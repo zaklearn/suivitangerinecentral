@@ -1,13 +1,14 @@
-"""M6 — Connexion, sessions et bootstrap de la base MySQL (Aiven, SSL).
+"""M6 — Connexion, sessions et bootstrap de la base MySQL.
 
 La configuration vient exclusivement de `st.secrets` en exécution Streamlit :
 
     [mysql]
     host = "..."
-    port = 12345
-    user = "avnadmin"
+    port = 3306
+    user = "suivi_app"
     password = "..."
-    database = "defaultdb"
+    database = "suivi_tangerine"
+    ssl_mode = "verify-ca"          # optionnel, voir ci-dessous
     ca_cert = \"\"\"-----BEGIN CERTIFICATE-----
     ...
     -----END CERTIFICATE-----\"\"\"
@@ -17,6 +18,25 @@ La configuration vient exclusivement de `st.secrets` en exécution Streamlit :
     email = "admin@example.org"
     password = "..."
 
+`ssl_mode` suit la terminologie MySQL et décide de ce qui est vérifié :
+
+* `disabled`        — TCP en clair. Acceptable **uniquement** quand la base
+                      n'est joignable que par un réseau privé (conteneurs sur
+                      le même réseau Docker, ou tunnel).
+* `require`         — chiffré, mais le certificat serveur n'est pas vérifié :
+                      protège de l'écoute passive, pas d'un intercepteur.
+* `verify-ca`       — chaîne du certificat vérifiée, nom d'hôte non vérifié.
+                      C'est le mode des certificats auto-signés que MySQL
+                      génère lui-même, dont le CN ne porte aucun nom de domaine.
+* `verify-identity` — chaîne **et** nom d'hôte vérifiés. Le mode le plus strict ;
+                      exige un certificat émis pour le nom d'hôte utilisé.
+
+Par défaut : `verify-identity` si `ca_cert` est fourni, `disabled` sinon — ce
+qui reproduit exactement le comportement antérieur.
+
+Sans `ca_cert`, les modes `verify-*` s'appuient sur le magasin de certificats
+du système.
+
 Aucun secret n'est écrit en dur. Pour les tests et l'outillage hors Streamlit,
 `APP_DATABASE_URL` permet de pointer une base locale (SQLite ou MySQL).
 """
@@ -24,6 +44,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import ssl
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -32,6 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, select, text
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.enums import Role
@@ -61,7 +83,7 @@ def _secrets() -> Any:
 
 
 def _ecrire_ca(ca_cert: str) -> str:
-    """Matérialise le certificat CA Aiven dans un fichier temporaire.
+    """Matérialise le certificat CA dans un fichier temporaire.
 
     PyMySQL attend un chemin, pas un contenu. Le fichier est créé avec les
     droits restreints du répertoire temporaire et supprimé à la sortie.
@@ -69,13 +91,66 @@ def _ecrire_ca(ca_cert: str) -> str:
     global _ca_tmpfile
     if _ca_tmpfile and Path(_ca_tmpfile).exists():
         return _ca_tmpfile
-    fd, chemin = tempfile.mkstemp(prefix="aiven-ca-", suffix=".pem")
+    fd, chemin = tempfile.mkstemp(prefix="mysql-ca-", suffix=".pem")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(ca_cert.strip() + "\n")
     os.chmod(chemin, 0o600)
     _ca_tmpfile = chemin
     atexit.register(lambda: Path(chemin).unlink(missing_ok=True))
     return chemin
+
+
+MODES_SSL = ("disabled", "require", "verify-ca", "verify-identity")
+
+
+def _bundle_ca_systeme() -> str:
+    """Chemin du magasin de certificats du système.
+
+    Utilisé par les modes `verify-*` quand aucun `ca_cert` n'est fourni, par
+    exemple pour un certificat Let's Encrypt, dont l'autorité est déjà connue
+    du système.
+    """
+    chemin = ssl.get_default_verify_paths().cafile
+    if chemin and Path(chemin).exists():
+        return chemin
+    try:
+        import certifi
+
+        return certifi.where()
+    except ModuleNotFoundError:
+        pass
+    raise RuntimeError(
+        "Aucun magasin de certificats système trouvé : renseignez `ca_cert` "
+        "dans la section [mysql], ou installez `certifi`."
+    )
+
+
+def construire_ssl_args(ssl_mode: str, ca_cert: str | None) -> dict:
+    """`connect_args` PyMySQL correspondant à un mode SSL.
+
+    PyMySQL ne vérifie le nom d'hôte que si un fichier CA est passé — et le
+    vérifie alors par défaut. C'est pourquoi `verify-ca` doit désactiver
+    explicitement `check_hostname`, et pourquoi les modes `verify-*` sans
+    `ca_cert` pointent le magasin du système plutôt que de ne rien passer.
+    """
+    mode = (ssl_mode or "").strip().lower()
+    if mode not in MODES_SSL:
+        raise RuntimeError(
+            f"ssl_mode inconnu : {ssl_mode!r}. Valeurs admises : "
+            + ", ".join(MODES_SSL)
+        )
+    if mode == "disabled":
+        return {}
+    if mode == "require":
+        # Sans fichier CA, PyMySQL chiffre sans rien vérifier.
+        return {"ssl": {}}
+    ca = _ecrire_ca(ca_cert) if ca_cert else _bundle_ca_systeme()
+    return {
+        "ssl": {
+            "ca": ca,
+            "check_hostname": mode == "verify-identity",
+        }
+    }
 
 
 def _url_et_connect_args() -> tuple[str, dict]:
@@ -98,19 +173,27 @@ def _url_et_connect_args() -> tuple[str, dict]:
             "ou la variable d'environnement APP_DATABASE_URL."
         )
 
-    host = section["host"]
-    port = int(section.get("port", 3306))
-    user = section["user"]
-    password = section["password"]
-    database = section["database"]
     ca_cert = section.get("ca_cert")
+    if ca_cert is not None and not str(ca_cert).strip():
+        # Un ca_cert laissé vide dans le fichier ne doit pas valoir « fourni ».
+        ca_cert = None
+    # Par défaut : le comportement antérieur — vérification complète quand un
+    # certificat est fourni, pas de TLS quand il n'y en a pas.
+    ssl_mode = section.get("ssl_mode") or ("verify-identity" if ca_cert else "disabled")
 
-    url = f"mysql+pymysql://{user}:{password}@{host}:{port}/{database}?charset=utf8mb4"
-    connect_args: dict = {}
-    if ca_cert:
-        # SSL obligatoire côté Aiven : on vérifie le certificat serveur.
-        connect_args["ssl"] = {"ca": _ecrire_ca(ca_cert)}
-    return url, connect_args
+    # URL.create échappe les caractères réservés : un mot de passe fort
+    # contenant @ : / ? # ne casse pas l'URL de connexion.
+    url = URL.create(
+        "mysql+pymysql",
+        username=section["user"],
+        password=section["password"],
+        host=section["host"],
+        port=int(section.get("port") or 3306),
+        database=section["database"],
+        query={"charset": "utf8mb4"},
+    ).render_as_string(hide_password=False)
+
+    return url, construire_ssl_args(ssl_mode, ca_cert)
 
 
 # --------------------------------------------------------------------------- #
