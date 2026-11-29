@@ -34,7 +34,9 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from core.enums import (
+    HEURES_PAR_JOUR,
     ModeNumerotation,
+    MotifCloture,
     NiveauAlerte,
     Role,
     StatutAlerte,
@@ -134,11 +136,20 @@ class Project(Base):
     client: Mapped[str] = mapped_column(
         String(255), nullable=False, default="Tangerine Central, LLC"
     )
+    # Volume contractuel INITIAL du Task Order, en jours-homme.
     budget_jours: Mapped[Decimal | None] = mapped_column(QTY, nullable=True)
+    # JH effectivement ACCORDES en plus du volume initial (CF-02). Une simple
+    # demande d extras ne touche pas ce champ : seul l octroi le fait.
+    jh_supplementaires: Mapped[Decimal] = mapped_column(
+        QTY, nullable=False, default=Decimal("0"), server_default="0"
+    )
     statut: Mapped[StatutProjet] = mapped_column(
         _enum(StatutProjet, "statut_projet_enum"),
         nullable=False,
         default=StatutProjet.ACTIF,
+    )
+    motif_cloture: Mapped[MotifCloture | None] = mapped_column(
+        _enum(MotifCloture, "motif_cloture_enum"), nullable=True
     )
     date_debut: Mapped[date | None] = mapped_column(Date, nullable=True)
     date_fin: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -148,6 +159,16 @@ class Project(Base):
 
     allocations: Mapped[list["Allocation"]] = relationship(back_populates="project")
     deliverables: Mapped[list["Deliverable"]] = relationship(back_populates="project")
+
+    @property
+    def jh_autorises(self) -> Decimal:
+        """JH initiaux + JH supplementaires accordes. Derive, jamais stocke."""
+        return Decimal(self.budget_jours or 0) + Decimal(self.jh_supplementaires or 0)
+
+    @property
+    def heures_autorisees(self) -> Decimal:
+        """Volume contractuel en heures : la reference de consommation."""
+        return self.jh_autorises * HEURES_PAR_JOUR
 
 
 class Allocation(Base):
@@ -204,6 +225,12 @@ class Entry(Base):
         _enum(TypeActivite, "type_activite_enum"), nullable=False
     )
     facturable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Imputation au volume contractuel du Task Order (G-02), volontairement
+    # INDEPENDANTE de `facturable` : une tache peut etre imputable et non
+    # facturable, ou l inverse. Defaut vrai, modifiable.
+    impute_contrat: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
     invoice_id: Mapped[int | None] = mapped_column(
         ForeignKey("invoices.id"), nullable=True, index=True
     )
@@ -218,6 +245,17 @@ class Entry(Base):
     project: Mapped[Project] = relationship()
     deliverable: Mapped[Deliverable | None] = relationship()
     invoice: Mapped["Invoice | None"] = relationship(back_populates="entries")
+
+    @property
+    def heures_contrat(self) -> Decimal:
+        """Heures imputees au volume contractuel, 0 si non imputable.
+
+        Exprime en heures de bout en bout : aucun passage par les JH, dont
+        l arrondi a deux decimales empecherait l exactitude.
+        """
+        if not self.impute_contrat:
+            return Decimal("0")
+        return self.heures_timesheet
 
     @property
     def heures_timesheet(self) -> Decimal:
@@ -283,6 +321,10 @@ class InvoiceLabor(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     invoice_id: Mapped[int] = mapped_column(ForeignKey("invoices.id"), nullable=False, index=True)
     item: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Identifiant de la tache d origine, pour le rapprochement (CF-09). Sans
+    # contrainte de cle etrangere et nullable : la ligne figee doit survivre a
+    # la disparition de l entree, etant un document emis.
+    entry_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     projet: Mapped[str] = mapped_column(String(255), nullable=False)
     deliverable_output: Mapped[str | None] = mapped_column(Text, nullable=True)
     quantite: Mapped[Decimal] = mapped_column(QTY, nullable=False)
@@ -316,7 +358,9 @@ class Alert(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), nullable=False)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    # NULL pour une alerte contractuelle, qui porte sur le projet entier et
+    # non sur un expert (CF-03). Reste renseigné pour les alertes par couple.
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     niveau: Mapped[NiveauAlerte] = mapped_column(
         _enum(NiveauAlerte, "niveau_alerte_enum"), nullable=False
     )
@@ -332,6 +376,32 @@ class Alert(Base):
 
     project: Mapped[Project] = relationship()
     user: Mapped[User] = relationship()
+
+
+class TimesheetSelection(Base):
+    """Derniere selection de taches retenue pour un timesheet mensuel (G-04).
+
+    Table de liaison sans logique propre : elle memorise quelles taches ont
+    ete retenues au dernier export d un mois, ce qui rend la regeneration
+    deterministe et permet le rapprochement avec les factures.
+
+    Une selection ENREGISTREE MAIS VIDE est representee par une ligne unique
+    dont entry_id vaut NULL, pour la distinguer d une absence de selection.
+    """
+
+    __tablename__ = "timesheet_selections"
+    __table_args__ = (
+        UniqueConstraint("user_id", "annee", "mois", "entry_id", name="uq_ts_sel"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    annee: Mapped[int] = mapped_column(Integer, nullable=False)
+    mois: Mapped[int] = mapped_column(Integer, nullable=False)
+    entry_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
 
 
 class AuditLog(Base):

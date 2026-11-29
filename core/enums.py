@@ -2,6 +2,16 @@
 from __future__ import annotations
 
 import enum
+from decimal import Decimal
+
+# Regle metier fondamentale : 1 jour-homme = 8 heures (arbitrages G-01/G-07).
+# L heure est l unite de reference unique pour la saisie, la consommation
+# contractuelle et les lignes LABOR. Les JH sont une unite contractuelle et
+# une valeur d affichage derivee.
+#
+# Les entrees historiques saisies en jours gardent leur propre
+# heures_par_jour_snap : cette constante ne les reinterprete pas (G-05).
+HEURES_PAR_JOUR = Decimal("8")
 
 
 class StrEnum(str, enum.Enum):
@@ -33,6 +43,17 @@ class StatutProjet(StrEnum):
     ACTIF = "actif"
     SUSPENDU = "suspendu"
     CLOS = "clos"
+
+
+class MotifCloture(StrEnum):
+    """Pourquoi un projet a ete cloture (G-08).
+
+    Le statut `clos` est conserve tel quel ; le motif est additif et reste
+    nul pour les projets clotures avant son introduction.
+    """
+
+    EPUISEMENT = "epuisement"
+    ACHEVEMENT = "achevement"
 
 
 class StatutLivrable(StrEnum):

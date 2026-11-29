@@ -11,12 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from core.db import heures_par_jour as _heures_par_jour_courant
 from core.db import get_config
-from core.enums import StatutFacture, Unite
+from core.enums import HEURES_PAR_JOUR, StatutFacture, Unite
 from core.models import Allocation, Entry, Invoice, Project, User
 
 CENT = Decimal("0.01")
@@ -101,6 +101,155 @@ def verifier_integrite(session: Session, reparer: bool = False) -> RapportIntegr
     rapport.nb_invoices = session.scalar(select(func.count()).select_from(Invoice)) or 0
     return rapport
 
+
+
+# --------------------------------------------------------------------------- #
+# Consommation contractuelle (CF-03) : une seule rèfrence, en heures
+# --------------------------------------------------------------------------- #
+def expr_heures(imputables_seulement: bool = False):
+    """Expression SQL des heures d'une entree.
+
+    Une entree en heures compte sa quantite telle quelle. Une entree
+    historique en jours est convertie par SON PROPRE snapshot, jamais par
+    une valeur courante : les donnees passees ne sont pas reinterpretees
+    (G-05).
+
+    `imputables_seulement` applique le filtre d'imputation contractuelle,
+    independant de `facturable` (G-02).
+    """
+    heures = case(
+        (Entry.unite == Unite.HEURE, Entry.quantite),
+        else_=Entry.quantite * func.coalesce(Entry.heures_par_jour_snap, HEURES_PAR_JOUR),
+    )
+    if not imputables_seulement:
+        return heures
+    return case((Entry.impute_contrat.is_(True), heures), else_=0)
+
+
+@dataclass
+class ConsommationProjet:
+    """Consommation contractuelle d'un Task Order, tous experts confondus.
+
+    Tout est tenu en heures ; les JH sont derives a l'affichage. C'est ce
+    qui rend les soldes exacts : le JH, arrondi a deux decimales, ne peut
+    pas servir de pivot sans perdre de la precision.
+    """
+
+    project_id: int
+    project_nom: str
+    statut: str
+    jh_initiaux: Decimal
+    jh_supplementaires: Decimal
+    heures_consommees: Decimal
+    nb_entrees: int = 0
+
+    @property
+    def jh_autorises(self) -> Decimal:
+        return self.jh_initiaux + self.jh_supplementaires
+
+    @property
+    def heures_autorisees(self) -> Decimal:
+        return self.jh_autorises * HEURES_PAR_JOUR
+
+    @property
+    def heures_restantes(self) -> Decimal:
+        return self.heures_autorisees - self.heures_consommees
+
+    @property
+    def jh_consommes(self) -> Decimal:
+        return (self.heures_consommees / HEURES_PAR_JOUR).quantize(CENT)
+
+    @property
+    def jh_restants(self) -> Decimal:
+        return (self.heures_restantes / HEURES_PAR_JOUR).quantize(CENT)
+
+    @property
+    def pct(self) -> Decimal:
+        if self.heures_autorisees <= 0:
+            return Decimal("100") if self.heures_consommees > 0 else Decimal("0")
+        return (self.heures_consommees / self.heures_autorisees * 100).quantize(CENT)
+
+
+def heures_consommees_projet(
+    session: Session, project_id: int, exclure_entry_id: int | None = None
+) -> Decimal:
+    """Heures imputees au contrat sur un projet, tous experts confondus.
+
+    `exclure_entry_id` sert au controle de depassement lors d'une
+    MODIFICATION : la contribution actuelle de l'entree est retiree avant
+    de comparer la nouvelle quantite au solde.
+    """
+    requete = select(func.coalesce(func.sum(expr_heures(True)), 0)).where(
+        Entry.project_id == project_id
+    )
+    if exclure_entry_id is not None:
+        requete = requete.where(Entry.id != exclure_entry_id)
+    return Decimal(str(session.scalar(requete) or 0))
+
+
+def consommation_projet(
+    session: Session, project_id: int | None = None
+) -> list[ConsommationProjet]:
+    """Consommation contractuelle par projet. Reference unique de l'app.
+
+    Alimente indifferemment le dashboard, la supervision et les alertes :
+    c'est precisement ce qui garantit qu'ils affichent le meme chiffre.
+    """
+    requete = (
+        select(
+            Project.id,
+            Project.nom,
+            Project.statut,
+            Project.budget_jours,
+            Project.jh_supplementaires,
+            func.coalesce(func.sum(expr_heures(True)), 0),
+            func.count(Entry.id),
+        )
+        .join(Entry, Entry.project_id == Project.id, isouter=True)
+        .group_by(
+            Project.id, Project.nom, Project.statut,
+            Project.budget_jours, Project.jh_supplementaires,
+        )
+        .order_by(Project.nom)
+    )
+    if project_id is not None:
+        requete = requete.where(Project.id == project_id)
+    return [
+        ConsommationProjet(
+            project_id=pid,
+            project_nom=nom,
+            statut=str(statut),
+            jh_initiaux=Decimal(str(initiaux or 0)),
+            jh_supplementaires=Decimal(str(extras or 0)),
+            heures_consommees=Decimal(str(heures or 0)),
+            nb_entrees=int(nb or 0),
+        )
+        for pid, nom, statut, initiaux, extras, heures, nb in session.execute(requete)
+    ]
+
+
+def solde_contractuel(
+    session: Session,
+    project_id: int,
+    exclure_entry_id: int | None = None,
+    verrouiller: bool = False,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Renvoie (heures_autorisees, heures_consommees, heures_restantes).
+
+    `verrouiller` pose un SELECT ... FOR UPDATE sur la ligne du projet :
+    sous MySQL, deux saisies simultanees sont ainsi serialisees et ne
+    peuvent pas franchir le solde ensemble. Sans effet sous SQLite, qui
+    serialise deja les transactions en ecriture.
+    """
+    requete = select(Project).where(Project.id == project_id)
+    if verrouiller:
+        requete = requete.with_for_update()
+    projet = session.scalars(requete).first()
+    if projet is None:
+        raise ValueError(f"projet inconnu : {project_id}")
+    autorisees = projet.heures_autorisees
+    consommees = heures_consommees_projet(session, project_id, exclure_entry_id)
+    return autorisees, consommees, autorisees - consommees
 
 # --------------------------------------------------------------------------- #
 # Règle 1 — montant = quantite x taux_applique
@@ -316,7 +465,9 @@ def calculer_consommation(
     hpj = _heures_par_jour_courant(session)
 
     consommation: dict[tuple[int, int], Decimal] = {}
-    requete = select(Entry)
+    # Seules les tâches imputées au contrat consomment du volume (G-02) :
+    # `facturable` est une propriété distincte et sans effet ici.
+    requete = select(Entry).where(Entry.impute_contrat.is_(True))
     if user_id is not None:
         requete = requete.where(Entry.user_id == user_id)
     if project_id is not None:

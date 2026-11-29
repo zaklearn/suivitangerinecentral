@@ -14,13 +14,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.audit import journaliser
 from core.db import get_config
 from core.enums import NiveauAlerte, StatutAlerte
-from core.integrity import ConsommationCouple, calculer_consommation, jours_consommes_entry
+from core.enums import HEURES_PAR_JOUR
+from core.integrity import consommation_projet, expr_heures
 from core.models import Alert, Entry, Project, User
 
 CENT = Decimal("0.01")
@@ -42,22 +43,33 @@ NIVEAU_PAR_STATUT = {
 
 @dataclass
 class LigneSupervision:
-    """Une ligne du tableau de supervision : un couple (expert, projet)."""
+    """Une ligne du tableau de supervision : un Task Order.
 
-    user_id: int
-    expert: str
+    Le volume contractuel étant global au projet (G-03), la ligne porte sur
+    le projet et non sur un couple expert/projet. Le détail par expert
+    reste disponible par `consommation_par_expert()`.
+
+    Tout est tenu en heures ; les JH sont dérivés à l'affichage.
+    """
+
     project_id: int
     projet: str
-    jours_alloues: Decimal
-    jours_consommes: Decimal
-    jours_restants: Decimal
+    statut_projet: str
+    jh_initiaux: Decimal
+    jh_supplementaires: Decimal
+    heures_autorisees: Decimal
+    heures_consommees: Decimal
+    heures_restantes: Decimal
+    jh_autorises: Decimal
+    jh_consommes: Decimal
+    jh_restants: Decimal
     pct: Decimal
     statut: str
+    nb_entrees: int = 0
 
     @property
     def en_alerte(self) -> bool:
         return self.statut != STATUT_OK
-
 
 def statut_couple(
     pct: Decimal, jours_restants: Decimal, seuil_alerte: int, seuil_critique: int
@@ -84,65 +96,77 @@ def tableau_supervision(
     debut: date | None = None,
     fin: date | None = None,
 ) -> list[LigneSupervision]:
-    """Tableau trié par criticité décroissante, puis par pourcentage."""
+    """Tableau de supervision par Task Order, trié par criticité.
+
+    `user_id` restreint la liste aux projets où l'expert a des entrées ; il
+    ne restreint pas la consommation, qui est contractuelle et globale.
+    """
     config = get_config(session)
     seuil_alerte = int(config.seuil_alerte_pct)
     seuil_critique = int(config.seuil_critique_pct)
 
-    couples = calculer_consommation(session, user_id=user_id, project_id=project_id)
-    if debut is not None or fin is not None:
-        couples = _recalculer_sur_periode(session, couples, debut, fin)
+    projets_vus: set[int] | None = None
+    if user_id is not None:
+        projets_vus = {
+            pid
+            for (pid,) in session.execute(
+                select(Entry.project_id).where(Entry.user_id == user_id).distinct()
+            )
+        }
 
-    noms_experts = {u.id: u.nom for u in session.scalars(select(User))}
-    lignes = [
-        LigneSupervision(
-            user_id=couple.user_id,
-            expert=noms_experts.get(couple.user_id, couple.user_nom),
-            project_id=couple.project_id,
-            projet=couple.project_nom,
-            jours_alloues=couple.jours_alloues,
-            jours_consommes=couple.jours_consommes,
-            jours_restants=couple.jours_restants,
-            pct=couple.pct,
-            statut=statut_couple(
-                couple.pct, couple.jours_restants, seuil_alerte, seuil_critique
-            ),
+    bornee = debut is not None or fin is not None
+    heures_periode: dict[int, Decimal] = {}
+    if bornee:
+        heures_periode = _heures_imputees_sur_periode(session, debut, fin)
+
+    lignes: list[LigneSupervision] = []
+    for c in consommation_projet(session, project_id):
+        if projets_vus is not None and c.project_id not in projets_vus:
+            continue
+        # Borner la période restreint la CONSOMMATION observée, pas le
+        # volume autorisé : un contrat n'est pas daté au mois.
+        consommees = (
+            heures_periode.get(c.project_id, Decimal("0")) if bornee else c.heures_consommees
         )
-        for couple in couples
-    ]
-    return sorted(lignes, key=lambda l: (ORDRE_CRITICITE[l.statut], -l.pct, l.expert))
+        restantes = c.heures_autorisees - consommees
+        pct = (
+            (consommees / c.heures_autorisees * 100).quantize(CENT)
+            if c.heures_autorisees > 0
+            else (Decimal("100") if consommees > 0 else Decimal("0"))
+        )
+        lignes.append(
+            LigneSupervision(
+                project_id=c.project_id,
+                projet=c.project_nom,
+                statut_projet=c.statut,
+                jh_initiaux=c.jh_initiaux,
+                jh_supplementaires=c.jh_supplementaires,
+                heures_autorisees=c.heures_autorisees,
+                heures_consommees=consommees,
+                heures_restantes=restantes,
+                jh_autorises=c.jh_autorises,
+                jh_consommes=(consommees / HEURES_PAR_JOUR).quantize(CENT),
+                jh_restants=(restantes / HEURES_PAR_JOUR).quantize(CENT),
+                pct=pct,
+                statut=statut_couple(pct, restantes, seuil_alerte, seuil_critique),
+                nb_entrees=c.nb_entrees,
+            )
+        )
+    return sorted(lignes, key=lambda l: (ORDRE_CRITICITE[l.statut], -l.pct, l.projet))
 
 
-def _recalculer_sur_periode(
-    session: Session,
-    couples: list[ConsommationCouple],
-    debut: date | None,
-    fin: date | None,
-) -> list[ConsommationCouple]:
-    """Restreint la consommation à une période, allocations inchangées.
-
-    Une allocation n'est pas datée : elle reste la référence, seule la
-    consommation est bornée.
-    """
-    hpj = Decimal(get_config(session).heures_par_jour)
-    requete = select(Entry)
+def _heures_imputees_sur_periode(
+    session: Session, debut: date | None, fin: date | None
+) -> dict[int, Decimal]:
+    """Heures imputées par projet sur une période bornée."""
+    requete = select(Entry.project_id, func.coalesce(func.sum(expr_heures(True)), 0)).group_by(
+        Entry.project_id
+    )
     if debut is not None:
         requete = requete.where(Entry.date_entry >= debut)
     if fin is not None:
         requete = requete.where(Entry.date_entry <= fin)
-
-    consommation: dict[tuple[int, int], Decimal] = {}
-    for entree in session.scalars(requete):
-        cle = (entree.user_id, entree.project_id)
-        consommation[cle] = consommation.get(cle, Decimal("0")) + jours_consommes_entry(
-            entree, hpj
-        )
-    for couple in couples:
-        couple.jours_consommes = consommation.get(
-            (couple.user_id, couple.project_id), Decimal("0")
-        ).quantize(CENT)
-    return couples
-
+    return {pid: Decimal(str(h or 0)) for pid, h in session.execute(requete)}
 
 def bandeau_alertes(session: Session) -> list[LigneSupervision]:
     """Couples en Alerte, Critique ou Épuisé, les plus graves d'abord."""
@@ -153,74 +177,67 @@ def bandeau_alertes(session: Session) -> list[LigneSupervision]:
 # Projection d'épuisement
 # --------------------------------------------------------------------------- #
 def date_projetee_epuisement(
-    session: Session, user_id: int, project_id: int, fenetre_jours: int = 30
+    session: Session, project_id: int, fenetre_jours: int = 30
 ) -> date | None:
-    """Extrapolation simple de la date d'épuisement, sur le rythme récent.
+    """Extrapolation de la date d'épuisement, sur le rythme récent.
 
-    Renvoie `None` s'il n'y a pas de rythme exploitable (aucune saisie dans la
-    fenêtre), si l'allocation est déjà épuisée, ou si aucune allocation n'est
-    définie.
+    Renvoie `None` sans rythme exploitable, sans volume défini, ou si le
+    volume est déjà épuisé.
     """
-    couples = calculer_consommation(session, user_id=user_id, project_id=project_id)
-    if not couples:
+    conso = consommation_projet(session, project_id)
+    if not conso:
         return None
-    couple = couples[0]
-    if couple.jours_alloues <= 0 or couple.jours_restants <= 0:
+    c = conso[0]
+    if c.heures_autorisees <= 0 or c.heures_restantes <= 0:
         return None
 
     aujourdhui = date.today()
     depuis = aujourdhui - timedelta(days=fenetre_jours)
-    hpj = Decimal(get_config(session).heures_par_jour)
-    recentes = session.scalars(
-        select(Entry).where(
-            Entry.user_id == user_id,
-            Entry.project_id == project_id,
-            Entry.date_entry >= depuis,
+    recentes = session.scalar(
+        select(func.coalesce(func.sum(expr_heures(True)), 0)).where(
+            Entry.project_id == project_id, Entry.date_entry >= depuis
         )
     )
-    consommes_recents = sum((jours_consommes_entry(e, hpj) for e in recentes), Decimal("0"))
-    if consommes_recents <= 0:
+    heures_recentes = Decimal(str(recentes or 0))
+    if heures_recentes <= 0:
         return None
 
-    rythme_par_jour = consommes_recents / Decimal(fenetre_jours)
-    jours_avant_epuisement = int((couple.jours_restants / rythme_par_jour).to_integral_value())
-    # Au-delà de ~5 ans la projection ne dit plus rien d'utile.
-    if jours_avant_epuisement > 1825:
+    rythme = heures_recentes / Decimal(fenetre_jours)
+    jours_avant = int((c.heures_restantes / rythme).to_integral_value())
+    if jours_avant > 1825:
         return None
-    return aujourdhui + timedelta(days=jours_avant_epuisement)
-
+    return aujourdhui + timedelta(days=jours_avant)
 
 # --------------------------------------------------------------------------- #
 # Alertes
 # --------------------------------------------------------------------------- #
 def generer_alertes(session: Session, auteur_id: int | None) -> list[Alert]:
-    """Enregistre une alerte par couple ayant franchi un seuil.
+    """Enregistre une alerte par Task Order ayant franchi un seuil.
 
-    Idempotent au niveau du couple et du niveau : si une alerte ouverte de même
-    niveau existe déjà, rien n'est ajouté — on ne réinonde pas la table à
-    chaque ouverture de l'écran.
+    Idempotent par projet et par niveau : une alerte ouverte de même niveau
+    n'est pas redoublée, pour ne pas réinonder la table à chaque ouverture
+    de l'écran. `user_id` reste nul : l'alerte porte sur le contrat.
     """
     nouvelles: list[Alert] = []
     ouvertes = {
-        (a.user_id, a.project_id, NiveauAlerte(a.niveau))
-        for a in session.scalars(
-            select(Alert).where(Alert.statut == StatutAlerte.OUVERTE)
-        )
+        (a.project_id, NiveauAlerte(a.niveau))
+        for a in session.scalars(select(Alert).where(Alert.statut == StatutAlerte.OUVERTE))
     }
     for ligne in bandeau_alertes(session):
         niveau = NIVEAU_PAR_STATUT[ligne.statut]
-        if (ligne.user_id, ligne.project_id, niveau) in ouvertes:
+        if (ligne.project_id, niveau) in ouvertes:
             continue
         alerte = Alert(
             project_id=ligne.project_id,
-            user_id=ligne.user_id,
+            user_id=None,
             niveau=niveau,
             pct=ligne.pct,
-            jours_restants=ligne.jours_restants,
+            jours_restants=ligne.jh_restants,
             message=(
-                f"{ligne.expert} / {ligne.projet} : {ligne.jours_consommes} jours "
-                f"consommés sur {ligne.jours_alloues} alloués ({ligne.pct} %), "
-                f"{ligne.jours_restants} restants — {ligne.statut}."
+                f"{ligne.projet} : {ligne.heures_consommees} h imputées sur "
+                f"{ligne.heures_autorisees} h autorisées ({ligne.pct} %), "
+                f"{ligne.heures_restantes} h restantes "
+                f"({ligne.jh_restants} JH) — {ligne.statut}."
             ),
             statut=StatutAlerte.OUVERTE,
         )
@@ -229,11 +246,9 @@ def generer_alertes(session: Session, auteur_id: int | None) -> list[Alert]:
     if nouvelles:
         session.flush()
         journaliser(
-            session, auteur_id, "alerts_generate", "alerts", None,
-            {"nb": len(nouvelles)},
+            session, auteur_id, "alerts_generate", "alerts", None, {"nb": len(nouvelles)}
         )
     return nouvelles
-
 
 def marquer_alerte_traitee(
     session: Session, auteur_id: int | None, alert_id: int
@@ -257,24 +272,35 @@ def lister_alertes(
 
 
 def depassement_a_signaler(session: Session, user_id: int, project_id: int) -> str | None:
-    """Message de dépassement à afficher à la saisie, le cas échéant (M8 §8.2)."""
-    couples = calculer_consommation(session, user_id=user_id, project_id=project_id)
-    if not couples:
+    """Message à afficher à la saisie quand le solde contractuel est tendu.
+
+    Purement informatif : le refus, lui, est posé par
+    `entries_service.valider_entree()`, c'est-à-dire côté service (G-07).
+    """
+    conso = consommation_projet(session, project_id)
+    if not conso:
         return None
-    couple = couples[0]
-    if couple.jours_alloues <= 0:
+    c = conso[0]
+    if c.heures_autorisees <= 0:
         return (
-            "Aucune allocation définie pour ce couple expert / projet : "
-            "toute saisie est en dépassement."
+            f"Aucun volume contractuel défini sur {c.project_nom} : toute "
+            "saisie imputable sera refusée tant que les JH du Task Order ne "
+            "sont pas renseignés."
         )
-    if couple.jours_restants <= 0:
+    if c.heures_restantes <= 0:
         return (
-            f"Allocation épuisée : {couple.jours_consommes} jours consommés sur "
-            f"{couple.jours_alloues} alloués. Les saisies suivantes sont en "
-            "dépassement."
+            f"Volume contractuel épuisé sur {c.project_nom} : "
+            f"{c.heures_consommees} h imputées sur {c.heures_autorisees} h. "
+            "Toute nouvelle saisie imputable sera refusée — faire accorder "
+            "des JH supplémentaires, ou marquer la tâche non imputable."
+        )
+    config = get_config(session)
+    if c.pct >= Decimal(int(config.seuil_alerte_pct)):
+        return (
+            f"{c.project_nom} : {c.pct} % du volume contractuel consommé, "
+            f"{c.heures_restantes} h ({c.jh_restants} JH) restantes."
         )
     return None
-
 
 # --------------------------------------------------------------------------- #
 # 8.4 Demande d'extras — brouillon uniquement, aucun envoi
@@ -287,10 +313,10 @@ def brouillon_demande_extras(
     jours_demandes: Decimal | float | str,
     justification: str,
 ) -> tuple[str, list[str]]:
-    """Rédige le texte d'une demande d'extras. Rien n'est envoyé.
+    """Rédige le texte d'une demande de JH supplémentaires. Rien n'est envoyé.
 
-    Conforme au principe « rien d'irréversible sans action explicite » : la
-    sortie est un texte à relire, copier et envoyer soi-même.
+    Et rien n'est accordé : seul `config_service.accorder_jh_supplementaires()`
+    augmente le volume autorisé (G-02). Une demande reste une demande.
     """
     expert = session.get(User, user_id)
     projet = session.get(Project, project_id)
@@ -307,35 +333,45 @@ def brouillon_demande_extras(
     if not str(justification or "").strip():
         return "", ["La justification est obligatoire."]
 
-    couples = calculer_consommation(session, user_id=user_id, project_id=project_id)
-    couple = couples[0] if couples else None
-    alloues = couple.jours_alloues if couple else Decimal("0")
-    consommes = couple.jours_consommes if couple else Decimal("0")
-    restants = couple.jours_restants if couple else Decimal("0")
-    projection = date_projetee_epuisement(session, user_id, project_id)
+    conso = consommation_projet(session, project_id)
+    c = conso[0] if conso else None
+    projection = date_projetee_epuisement(session, project_id)
 
-    texte = f"""Objet : demande de jours supplémentaires — {projet.nom} ({expert.nom})
-
-Projet          : {projet.nom}{f" (n° {projet.numero})" if projet.numero else ""}
-Expert          : {expert.nom}
-Jours alloués   : {alloues}
-Jours consommés : {consommes} ({couple.pct if couple else 0} %)
-Jours restants  : {restants}
-{f"Épuisement projeté : {projection.isoformat()}" if projection else "Épuisement projeté : non estimable sur le rythme récent"}
-
-Jours supplémentaires demandés : {jours}
-
-Justification :
-{justification.strip()}
-
-Demande à relire et à transmettre manuellement — ce brouillon n'a pas été envoyé.
-"""
+    numero = f" (n° {projet.numero})" if projet.numero else ""
+    lignes = [
+        f"Objet : demande de JH supplémentaires — {projet.nom} ({expert.nom})",
+        "",
+        f"Task Order      : {projet.nom}{numero}",
+        f"Demandeur       : {expert.nom}",
+    ]
+    if c is not None:
+        lignes += [
+            f"JH initiaux     : {c.jh_initiaux}",
+            f"JH accordés     : {c.jh_supplementaires}",
+            f"Total autorisé  : {c.jh_autorises} JH = {c.heures_autorisees} h",
+            f"Heures imputées : {c.heures_consommees} h ({c.pct} %)",
+            f"Heures restantes: {c.heures_restantes} h ({c.jh_restants} JH)",
+        ]
+    lignes += [
+        (
+            f"Épuisement proj.: {projection.isoformat()}"
+            if projection
+            else "Épuisement proj.: non estimable sur le rythme récent"
+        ),
+        "",
+        f"JH supplémentaires demandés : {jours}",
+        "",
+        "Justification :",
+        justification.strip(),
+        "",
+        "Demande à relire et à transmettre manuellement — ce brouillon n'a pas",
+        "été envoyé, et n'accorde aucun JH. L'octroi se fait dans Configuration.",
+    ]
     journaliser(
         session, auteur_id, "extras_request_draft", "projects", project_id,
         {"user_id": user_id, "jours_demandes": jours},
     )
-    return texte, []
-
+    return "\n".join(lignes) + "\n", []
 
 def exporter_vue_xlsx(lignes: list[LigneSupervision]) -> BytesIO:
     """Export de la vue de supervision. Classeur simple, sans modèle imposé."""
@@ -345,26 +381,28 @@ def exporter_vue_xlsx(lignes: list[LigneSupervision]) -> BytesIO:
     workbook = Workbook()
     ws = workbook.active
     ws.title = "Supervision"
-    entetes = [
-        "Expert", "Projet", "Jours alloués", "Jours consommés",
-        "Jours restants", "%", "Statut",
-    ]
-    ws.append(entetes)
+    ws.append([
+        "Task Order", "Statut projet", "JH initiaux", "JH accordés",
+        "JH autorisés", "Heures autorisées", "Heures imputées",
+        "Heures restantes", "JH restants", "%", "Situation",
+    ])
     for cellule in ws[1]:
         cellule.font = Font(bold=True)
     for ligne in lignes:
-        ws.append(
-            [
-                ligne.expert,
-                ligne.projet,
-                float(ligne.jours_alloues),
-                float(ligne.jours_consommes),
-                float(ligne.jours_restants),
-                float(ligne.pct),
-                ligne.statut,
-            ]
-        )
-    for index, largeur in enumerate([26, 34, 14, 16, 14, 8, 12], start=1):
+        ws.append([
+            ligne.projet,
+            ligne.statut_projet,
+            float(ligne.jh_initiaux),
+            float(ligne.jh_supplementaires),
+            float(ligne.jh_autorises),
+            float(ligne.heures_autorisees),
+            float(ligne.heures_consommees),
+            float(ligne.heures_restantes),
+            float(ligne.jh_restants),
+            float(ligne.pct),
+            ligne.statut,
+        ])
+    for index, largeur in enumerate([30, 14, 12, 12, 13, 17, 15, 16, 12, 8, 12], start=1):
         ws.column_dimensions[ws.cell(row=1, column=index).column_letter].width = largeur
     ws.freeze_panes = "A2"
 

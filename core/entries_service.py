@@ -24,8 +24,8 @@ from sqlalchemy.orm import Session, selectinload
 
 from core.audit import journaliser
 from core.db import get_config
-from core.enums import StatutFacture, TypeActivite, Unite
-from core.integrity import arrondi_money, jours_consommes_entry
+from core.enums import HEURES_PAR_JOUR, StatutFacture, StatutProjet, TypeActivite, Unite
+from core.integrity import arrondi_money, jours_consommes_entry, solde_contractuel
 from core.models import Allocation, Deliverable, Entry, Invoice, Project, User
 
 
@@ -82,8 +82,16 @@ def valider_entree(
     unite: Unite | str,
     quantite: Any,
     deliverable_id: int | None = None,
+    impute_contrat: bool = True,
+    exclure_entry_id: int | None = None,
+    heures_actuelles: Decimal | None = None,
 ) -> tuple[list[str], Decimal | None]:
-    """Valide une saisie et renvoie `(erreurs, taux_applique)`."""
+    """Valide une saisie et renvoie (erreurs, taux_applique).
+
+    Quatre refus sont poses ici, cote service, et non dans l'interface :
+    une unite autre que l'heure, un projet clos, un TJM manquant, et le
+    depassement du solde contractuel.
+    """
     erreurs: list[str] = []
 
     qte = _vers_decimal(quantite)
@@ -91,6 +99,15 @@ def valider_entree(
         erreurs.append("La quantité doit être numérique.")
     elif qte <= 0:
         erreurs.append("La quantité doit être strictement positive.")
+
+    # L'heure est l'unite de saisie unique (G-01). Les entrees historiques
+    # en jours restent lisibles, mais plus aucune n'est creee.
+    unite_val = Unite(unite)
+    if unite_val is not Unite.HEURE:
+        erreurs.append(
+            "Les tâches se saisissent exclusivement en heures : "
+            f"1 jour-homme = {HEURES_PAR_JOUR} heures."
+        )
 
     user = session.get(User, user_id)
     if user is None:
@@ -102,6 +119,12 @@ def valider_entree(
     if projet is None:
         erreurs.append("Projet inconnu.")
     else:
+        if StatutProjet(projet.statut) is StatutProjet.CLOS:
+            erreurs.append(
+                f"Le projet {projet.nom} est clôturé : plus aucune saisie "
+                "n'y est possible. Les prestations déjà enregistrées restent "
+                "facturables."
+            )
         alloue = session.scalars(
             select(Allocation).where(
                 Allocation.user_id == user_id, Allocation.project_id == project_id
@@ -109,7 +132,7 @@ def valider_entree(
         ).first()
         if alloue is None:
             erreurs.append(
-                f"Le projet « {projet.nom} » n'est pas alloué à {user.nom} "
+                f"Le projet {projet.nom} n'est pas alloué à {user.nom} "
                 "(allocation à créer par l'admin)."
             )
 
@@ -120,22 +143,44 @@ def valider_entree(
         elif livrable.project_id != project_id:
             erreurs.append("Le livrable choisi n'appartient pas au projet sélectionné.")
 
-    unite_val = Unite(unite)
-    taux = user.tjm_pour(unite_val)
-    if taux is None or Decimal(taux) <= 0:
-        libelle = "tjm_jour" if unite_val is Unite.JOUR else "tjm_heure"
+    taux = user.tjm_pour(unite_val) if unite_val is Unite.HEURE else None
+    if unite_val is Unite.HEURE and (taux is None or Decimal(taux) <= 0):
         erreurs.append(
-            f"Le {libelle} de {user.nom} n'est pas défini : "
+            f"Le tarif horaire de {user.nom} n'est pas défini : "
             "définir le TJM de l'expert (admin)."
         )
         taux = None
 
+    # Solde contractuel : seules les taches IMPUTABLES le consomment (G-02),
+    # et le depassement est refuse (G-07). Une correction qui n'augmente pas
+    # la consommation reste possible, meme si le projet est deja au-dela.
+    if (
+        impute_contrat
+        and projet is not None
+        and qte is not None
+        and qte > 0
+        and not erreurs
+    ):
+        reference = heures_actuelles if heures_actuelles is not None else Decimal("0")
+        if qte > reference:
+            autorisees, _consommees, restantes = solde_contractuel(
+                session, project_id, exclure_entry_id=exclure_entry_id, verrouiller=True
+            )
+            if autorisees <= 0:
+                erreurs.append(
+                    f"Aucun volume contractuel défini sur {projet.nom} : "
+                    "renseigner les JH du Task Order avant toute saisie imputable."
+                )
+            elif qte > restantes:
+                erreurs.append(
+                    f"Dépassement du volume contractuel de {projet.nom} : "
+                    f"{qte} h demandées, {restantes} h restantes sur "
+                    f"{autorisees} h autorisées. Faire accorder des JH "
+                    "supplémentaires, ou marquer la tâche non imputable."
+                )
+
     return erreurs, Decimal(taux) if taux is not None else None
 
-
-# --------------------------------------------------------------------------- #
-# Création / édition / suppression
-# --------------------------------------------------------------------------- #
 def creer_entree(
     session: Session,
     auteur_id: int | None,
@@ -148,19 +193,20 @@ def creer_entree(
     deliverable_id: int | None = None,
     note_livrable: str | None = None,
     facturable: bool = True,
+    impute_contrat: bool = True,
 ) -> tuple[Entry | None, list[str]]:
     """Crée une entrée en figeant TJM et conversion heures/jour."""
     erreurs, taux = valider_entree(
-        session, user_id, project_id, unite, quantite, deliverable_id
+        session, user_id, project_id, unite, quantite, deliverable_id,
+        impute_contrat=impute_contrat,
     )
     if erreurs or taux is None:
         return None, erreurs
 
     unite_val = Unite(unite)
     qte = Decimal(str(quantite))
-    hpj_snap = (
-        Decimal(get_config(session).heures_par_jour) if unite_val is Unite.JOUR else None
-    )
+    # Plus aucune entree en jours n'est creee : pas de snapshot a figer.
+    hpj_snap = None
 
     entry = Entry(
         user_id=user_id,
@@ -175,6 +221,7 @@ def creer_entree(
         note_livrable=(note_livrable or "").strip() or None,
         type_activite=TypeActivite(type_activite),
         facturable=bool(facturable),
+        impute_contrat=bool(impute_contrat),
     )
     session.add(entry)
     session.flush()
@@ -188,6 +235,7 @@ def creer_entree(
             "quantite": qte,
             "taux_applique": taux,
             "montant": entry.montant,
+            "impute_contrat": bool(impute_contrat),
             "pour_le_compte_de": user_id if auteur_id != user_id else None,
         },
     )
@@ -219,7 +267,19 @@ def modifier_entree(
         "quantite": champs.get("quantite", entry.quantite),
         "deliverable_id": champs.get("deliverable_id", entry.deliverable_id),
     }
-    erreurs, taux_courant = valider_entree(session, entry.user_id, **fusion)
+    impute_voulu = bool(champs.get("impute_contrat", entry.impute_contrat))
+    # La contribution actuelle de l'entree est retiree du solde avant
+    # comparaison : sans cela, reduire une tache de 10 h a 5 h serait refuse
+    # des que le projet frole son plafond.
+    heures_actuelles = entry.heures_contrat if entry.project_id == fusion["project_id"] else Decimal("0")
+    erreurs, taux_courant = valider_entree(
+        session,
+        entry.user_id,
+        impute_contrat=impute_voulu,
+        exclure_entry_id=entry.id,
+        heures_actuelles=heures_actuelles,
+        **fusion,
+    )
     if erreurs:
         return None, erreurs
 
@@ -229,7 +289,7 @@ def modifier_entree(
 
     for cle in (
         "project_id", "deliverable_id", "date_entry", "note_livrable",
-        "type_activite", "facturable",
+        "type_activite", "facturable", "impute_contrat",
     ):
         if cle not in champs:
             continue
@@ -238,7 +298,7 @@ def modifier_entree(
             valeur = (valeur or "").strip() or None
         elif cle == "type_activite":
             valeur = TypeActivite(valeur)
-        elif cle == "facturable":
+        elif cle in ("facturable", "impute_contrat"):
             valeur = bool(valeur)
         if getattr(entry, cle) != valeur:
             modifies[cle] = valeur
@@ -314,6 +374,14 @@ def dupliquer_entree(
     source = session.get(Entry, entry_id)
     if source is None:
         return None, ["Entrée inconnue."]
+    if Unite(source.unite) is not Unite.HEURE:
+        # Dupliquer produirait une nouvelle entrée en jours, ce que la règle
+        # horaire interdit. Convertir d'office serait une conversion
+        # silencieuse, écartée par G-05 : on refuse, et on le dit.
+        return None, [
+            "Cette tâche historique est exprimée en jours et ne peut pas être "
+            "dupliquée : saisir une nouvelle tâche en heures."
+        ]
     return creer_entree(
         session,
         auteur_id,
@@ -326,6 +394,7 @@ def dupliquer_entree(
         deliverable_id=source.deliverable_id,
         note_livrable=source.note_livrable,
         facturable=source.facturable,
+        impute_contrat=source.impute_contrat,
     )
 
 

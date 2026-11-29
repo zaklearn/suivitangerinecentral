@@ -19,6 +19,7 @@ from sqlalchemy import Select, case, func, select
 from sqlalchemy.orm import Session
 
 from core.db import heures_par_jour as _heures_par_jour_courant
+from core.integrity import consommation_projet, expr_heures
 from core.enums import StatutFacture, StatutLivrable, StatutProjet, Unite
 from core.models import Deliverable, Entry, Invoice, Project, User
 
@@ -26,11 +27,8 @@ CENT = Decimal("0.01")
 
 
 def _expr_heures():
-    """Expression SQL des heures timesheet d'une entrée (option C)."""
-    return case(
-        (Entry.unite == Unite.HEURE, Entry.quantite),
-        else_=Entry.quantite * func.coalesce(Entry.heures_par_jour_snap, 0),
-    )
+    """Heures travaillées d'une entrée, imputables ou non — expression partagée."""
+    return expr_heures(False)
 
 
 def _expr_jours(heures_par_jour: Decimal):
@@ -170,46 +168,49 @@ def kpis_projets(session: Session, user_id: int | None = None) -> dict[str, int]
 def avancement_par_projet(
     session: Session, user_id: int | None = None, project_id: int | None = None
 ) -> list[dict]:
-    """Jours consommés par projet, face au budget du projet."""
-    hpj = _heures_par_jour_courant(session)
-    requete = (
-        select(
-            Project.id,
-            Project.nom,
-            Project.budget_jours,
-            func.sum(_expr_jours(hpj)),
-            func.count(Entry.id),
-        )
-        .join(Entry, Entry.project_id == Project.id, isouter=True)
-        .group_by(Project.id, Project.nom, Project.budget_jours)
-        .order_by(Project.nom)
-    )
+    """Avancement contractuel par Task Order, en heures.
+
+    Délègue à `integrity.consommation_projet()`, qui est la référence
+    unique de l'application (CF-03) : dashboard, supervision et alertes
+    affichent ainsi forcément le même chiffre.
+
+    `user_id` n'est plus un filtre de consommation : le volume contractuel
+    est global au projet, tous experts confondus (G-03). Il restreint
+    seulement la LISTE des projets à ceux où l'expert a des entrées.
+    """
+    projets_vus: set[int] | None = None
     if user_id is not None:
-        requete = requete.where(Entry.user_id == user_id)
-    if project_id is not None:
-        requete = requete.where(Project.id == project_id)
+        projets_vus = {
+            pid
+            for (pid,) in session.execute(
+                select(Entry.project_id).where(Entry.user_id == user_id).distinct()
+            )
+        }
 
     lignes = []
-    for pid, nom, budget, consommes, nb in session.execute(requete):
-        budget_dec = _dec(budget)
-        consommes_dec = _dec(consommes)
+    for c in consommation_projet(session, project_id):
+        if projets_vus is not None and c.project_id not in projets_vus:
+            continue
         lignes.append(
             {
-                "project_id": pid,
-                "projet": nom,
-                "budget_jours": budget_dec,
-                "jours_consommes": consommes_dec,
-                "jours_restants": budget_dec - consommes_dec,
-                "pct": (
-                    (consommes_dec / budget_dec * 100).quantize(CENT)
-                    if budget_dec > 0
-                    else (Decimal("100") if consommes_dec > 0 else Decimal("0"))
-                ),
-                "nb_entrees": int(nb or 0),
+                "project_id": c.project_id,
+                "projet": c.project_nom,
+                "statut": c.statut,
+                "jh_initiaux": c.jh_initiaux,
+                "jh_supplementaires": c.jh_supplementaires,
+                "jh_autorises": c.jh_autorises,
+                "heures_autorisees": c.heures_autorisees,
+                "heures_consommees": c.heures_consommees,
+                "heures_restantes": c.heures_restantes,
+                # Les JH restent exposés, mais dérivés à l'affichage.
+                "jours_consommes": c.jh_consommes,
+                "jours_restants": c.jh_restants,
+                "budget_jours": c.jh_autorises,
+                "pct": c.pct,
+                "nb_entrees": c.nb_entrees,
             }
         )
     return lignes
-
 
 def facture_par_mois(session: Session, user_id: int | None = None) -> list[dict]:
     """Montants émis et payés par mois d'émission."""

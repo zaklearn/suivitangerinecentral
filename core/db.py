@@ -56,7 +56,7 @@ from sqlalchemy import Engine, create_engine, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
-from core.enums import Role
+from core.enums import HEURES_PAR_JOUR, Role
 from core.models import Base, Config, User
 from core.security import hash_password
 
@@ -327,6 +327,10 @@ def get_config(session: Session) -> Config:
 
 
 def heures_par_jour(session: Session) -> Decimal:
-    """Valeur courante de `config.heures_par_jour` (> 0 garantie)."""
-    valeur = Decimal(get_config(session).heures_par_jour)
-    return valeur if valeur > 0 else Decimal("8")
+    """Facteur de conversion JH <-> heures : la constante metier, 8.
+
+    `config.heures_par_jour` subsiste en base pour que les entrees
+    historiques restent interpretables via leur propre snapshot, mais ce
+    facteur n est plus reglable : 1 jour-homme = 8 heures (G-01/G-07).
+    """
+    return HEURES_PAR_JOUR

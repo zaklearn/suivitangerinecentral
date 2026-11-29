@@ -15,7 +15,9 @@ from sqlalchemy.orm import Session
 
 from core.audit import journaliser
 from core.db import get_config
-from core.enums import StatutLivrable, StatutProjet
+from core.enums import HEURES_PAR_JOUR
+from core.integrity import consommation_projet
+from core.enums import MotifCloture, StatutLivrable, StatutProjet
 from core.models import Allocation, Config, Deliverable, Entry, Project, User
 
 
@@ -146,6 +148,7 @@ def creer_projet(
         numero=(str(champs.get("numero") or "").strip() or None),
         client=str(champs.get("client") or "Tangerine Central, LLC").strip(),
         budget_jours=_vers_decimal(champs.get("budget_jours"), Decimal("0")),
+        jh_supplementaires=Decimal("0"),
         statut=StatutProjet(champs.get("statut", StatutProjet.ACTIF)),
         date_debut=champs.get("date_debut"),
         date_fin=champs.get("date_fin"),
@@ -177,12 +180,27 @@ def modifier_projet(
 
     nouveau_statut = champs.get("statut")
     if nouveau_statut is not None and StatutProjet(nouveau_statut) is StatutProjet.CLOS:
-        avertissement = avertissement_cloture(session, project_id)
-        if avertissement and not champs.get("forcer_cloture"):
-            return None, [avertissement]
+        # Le motif est obligatoire à la clôture (G-08) : épuisement du volume
+        # ou achèvement du projet. Le statut `clos` reste inchangé.
+        motif = champs.get("motif_cloture")
+        if motif is None:
+            return None, [
+                "Préciser le motif de clôture : épuisement du volume "
+                "contractuel, ou achèvement du projet."
+            ]
+        try:
+            MotifCloture(motif)
+        except ValueError:
+            return None, [f"Motif de clôture inconnu : {motif!r}."]
+        avertissements = avertissement_cloture(session, project_id)
+        if avertissements and not champs.get("forcer_cloture"):
+            return None, avertissements
 
     modifies: dict[str, Any] = {}
-    for cle in ("nom", "numero", "client", "budget_jours", "statut", "date_debut", "date_fin"):
+    for cle in (
+        "nom", "numero", "client", "budget_jours", "statut",
+        "motif_cloture", "date_debut", "date_fin",
+    ):
         if cle not in champs:
             continue
         valeur = champs[cle]
@@ -194,17 +212,35 @@ def modifier_projet(
             valeur = _vers_decimal(valeur, Decimal("0"))
         elif cle == "statut":
             valeur = StatutProjet(valeur)
+        elif cle == "motif_cloture":
+            valeur = MotifCloture(valeur) if valeur else None
         if getattr(projet, cle) != valeur:
             modifies[cle] = valeur
             setattr(projet, cle, valeur)
+    if (
+        nouveau_statut is not None
+        and StatutProjet(nouveau_statut) is not StatutProjet.CLOS
+        and projet.motif_cloture is not None
+    ):
+        # Un projet réouvert n'a plus de motif de clôture à porter.
+        modifies["motif_cloture"] = None
+        projet.motif_cloture = None
+
     if modifies:
         session.flush()
         journaliser(session, auteur_id, "project_update", "projects", project_id, modifies)
     return projet, []
 
 
-def avertissement_cloture(session: Session, project_id: int) -> str | None:
-    """Message si le projet porte des entrées facturables non encore facturées."""
+def avertissement_cloture(session: Session, project_id: int) -> list[str]:
+    """Ce que l'utilisateur doit savoir avant de clôturer un projet.
+
+    Renvoie une liste, et non un seul message : il y a deux choses à dire,
+    les prestations non encore facturées et le solde contractuel restant
+    (G-09). Liste vide = rien à signaler.
+    """
+    messages: list[str] = []
+
     nb = session.scalar(
         select(func.count())
         .select_from(Entry)
@@ -215,12 +251,90 @@ def avertissement_cloture(session: Session, project_id: int) -> str | None:
         )
     )
     if nb:
-        return (
-            f"{nb} entrée(s) facturable(s) de ce projet ne sont pas encore facturées. "
-            "Facturez-les ou cochez « clôturer malgré tout »."
+        messages.append(
+            f"{nb} entrée(s) facturable(s) de ce projet ne sont pas encore "
+            "facturées. Elles resteront facturables après la clôture."
         )
-    return None
 
+    conso = consommation_projet(session, project_id)
+    if conso:
+        c = conso[0]
+        if c.heures_autorisees <= 0:
+            messages.append("Aucun volume contractuel n'est défini sur ce projet.")
+        elif c.heures_restantes > 0:
+            messages.append(
+                f"Solde contractuel non consommé : {c.heures_restantes} h "
+                f"({c.jh_restants} JH) sur {c.heures_autorisees} h autorisées. "
+                "À régulariser si nécessaire : aucune tâche ni facturation "
+                "n'est créée automatiquement."
+            )
+        elif c.heures_restantes < 0:
+            messages.append(
+                f"Volume contractuel dépassé de {-c.heures_restantes} h "
+                f"({c.heures_consommees} h consommées sur {c.heures_autorisees} h)."
+            )
+    return messages
+
+
+def accorder_jh_supplementaires(
+    session: Session,
+    auteur_id: int | None,
+    project_id: int,
+    jours: Any,
+    justification: str,
+) -> tuple[Project | None, list[str]]:
+    """Octroie effectivement des JH supplémentaires à un Task Order.
+
+    À distinguer de `alerts_service.brouillon_demande_extras()`, qui ne
+    produit qu'une DEMANDE : seul cet octroi augmente le volume autorisé
+    (CF-02). Le volume initial `budget_jours` n'est jamais touché, de sorte
+    que contrat et avenants restent distinguables.
+    """
+    projet = session.get(Project, project_id)
+    if projet is None:
+        return None, ["Projet inconnu."]
+    montant = _vers_decimal(jours)
+    if montant is None:
+        return None, ["Le nombre de JH doit être numérique."]
+    if montant == 0:
+        return None, ["Le nombre de JH accordés ne peut pas être nul."]
+    if not str(justification or "").strip():
+        return None, ["La justification est obligatoire."]
+
+    avant = Decimal(projet.jh_supplementaires or 0)
+    apres = avant + montant
+    if apres < 0:
+        return None, [
+            f"Retrait impossible : {avant} JH supplémentaires accordés, "
+            f"retrait de {-montant} JH demandé."
+        ]
+    # Un retrait ne doit pas faire passer le volume autorisé sous ce qui est
+    # déjà consommé : les heures travaillées ne s'annulent pas.
+    if montant < 0:
+        conso = consommation_projet(session, project_id)
+        if conso:
+            nouvelles_heures = (Decimal(projet.budget_jours or 0) + apres) * HEURES_PAR_JOUR
+            if nouvelles_heures < conso[0].heures_consommees:
+                return None, [
+                    f"Retrait impossible : {conso[0].heures_consommees} h sont "
+                    f"déjà imputées, le retrait ramènerait le volume à "
+                    f"{nouvelles_heures} h."
+                ]
+
+    projet.jh_supplementaires = apres
+    session.flush()
+    journaliser(
+        session, auteur_id, "project_extras_grant", "projects", project_id,
+        {
+            "jh_accordes": montant,
+            "jh_supplementaires_avant": avant,
+            "jh_supplementaires_apres": apres,
+            "jh_initiaux": projet.budget_jours,
+            "heures_autorisees": projet.heures_autorisees,
+            "justification": justification.strip(),
+        },
+    )
+    return projet, []
 
 def projet_supprimable(session: Session, project_id: int) -> bool:
     """Un projet portant des entrées n'est jamais supprimé : il passe `clos`."""
