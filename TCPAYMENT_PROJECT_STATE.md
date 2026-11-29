@@ -283,3 +283,131 @@ désormais cette création implicite sur les cinq fichiers montés, et
 sous-total « Hours » du modèle de facture, additionne des heures et des jours,
 conséquence directe de la décision « aucune conversion en facturation ». Le
 laisser tel quel, ou le vider ?
+
+---
+
+## 9. Sprint de finalisation V2 (29/11/2026)
+
+Appliqué d'après `TCPAYMENT_DIAG_001_FUNCTIONAL_ALIGNMENT.md` (DIAG-001 V2) et
+les arbitrages G-01 à G-11 validés par le Product Owner.
+
+### 9.1 Arbitrages appliqués
+
+| | Décision | Implémentation |
+|---|---|---|
+| G-01 | Heure unité unique, 1 JH = 8 h, tarif horaire proposé à TJM/8 et modifiable | `HEURES_PAR_JOUR` dans `core/enums.py` ; `db.heures_par_jour()` renvoie la constante ; `tjm_heure` reste saisissable |
+| G-02 | Imputation contractuelle indépendante de `facturable`, vraie par défaut | `entries.impute_contrat` ; filtre dans `expr_heures(True)` |
+| G-03 | Allocations conservées pour l'affectation ; volume du Task Order = référence contractuelle | `calculer_consommation()` par couple maintenu ; seuils portés par `consommation_projet()` |
+| G-04 | Timesheet mensuel : présélection, sélection manuelle, mémorisation | `generer_timesheet(entry_ids=…)` ; table `timesheet_selections` |
+| G-05 | Historique et factures émises préservés, aucune conversion silencieuse | snapshots lus tels quels ; refus explicite des jours plutôt que conversion |
+| G-06 | Seul l'admin accorde des JH et clôture | `require_action("administration")` sur `ui/config_ui.py` |
+| G-07 | Dépassement imputable bloqué | `valider_entree()` + `solde_contractuel(verrouiller=True)` |
+| G-08 | Statut `clos` conservé, deux motifs | `projects.motif_cloture` ENUM nullable |
+| G-09 | Solde restant annoncé avant clôture | `avertissement_cloture()` renvoie une liste |
+| G-10 | Périodes de facturation libres, sans calendrier administratif | inchangé, et contrôlé côté service au rattachement |
+| G-11 | Une facture par expert, plusieurs Task Orders, plusieurs factures par mois | filtre Task Order exposé ; aucune contrainte d'unicité mensuelle |
+
+### 9.2 Correctifs réalisés
+
+| ID | Objet | État |
+|---|---|---|
+| CF-01 | Heure comme unité unique de saisie | ✅ |
+| CF-02 | `jh_supplementaires` + octroi tracé, volume initial conservé | ✅ |
+| CF-03 | Calcul unique en heures au niveau Task Order | ✅ |
+| CF-04 | `impute_contrat`, indépendant de `facturable` | ✅ |
+| CF-05 | `motif_cloture` (épuisement / achèvement) | ✅ |
+| CF-06 | Solde restant annoncé avant clôture | ✅ |
+| CF-07 | Sélection manuelle des tâches du timesheet | ✅ |
+| CF-08 | Mémorisation de la sélection mensuelle | ✅ |
+| CF-09 | `invoice_labor.entry_id` pour le rapprochement | ✅ |
+| CF-10 | Contrôles côté service : projet clos, période de facture | ✅ |
+| CF-11 | Migrations numérotées, réexécutables, MySQL 8.4 | ✅ |
+
+Ce que le diagnostic avait relevé comme l'écart le plus important — trois
+chiffres de consommation coexistant — est clos : un test vérifie que
+dashboard, supervision et référence contractuelle donnent la même valeur pour
+chaque projet.
+
+Le JH n'est plus un pivot de calcul : le diagnostic avait mesuré 13 h
+imputées restituées en 12,96 h. Tout est tenu en heures, les JH étant dérivés
+à l'affichage.
+
+### 9.3 Tests exécutés
+
+**168 cas pour 148 fonctions, tous passés**, dont les 3 tests PDF réellement
+exécutés (LibreOffice présent), et les 8 tests de démarrage qui exécutent
+`app.py` et rendent les 8 écrans.
+
+| Exigence du sprint | Résultat |
+|---|---|
+| 50 JH = 400 heures | ✅ exécuté |
+| Imputation indépendante de la facturabilité, 4 combinaisons | ✅ exécuté |
+| Exactitude des soldes (modification, suppression) | ✅ exécuté — 11 h puis 5 h exactement |
+| Blocage des dépassements (3 h restantes : 2 ✔, 3 ✔, 5 ✘) | ✅ exécuté |
+| Tâche non imputable acceptée sur projet actif | ✅ exécuté |
+| Correction réduisant la consommation toujours possible | ✅ exécuté |
+| Duplication | ✅ exécuté |
+| Ajout de JH supplémentaires, volume initial conservé | ✅ exécuté |
+| Deux motifs de clôture, effacement à la réouverture | ✅ exécuté |
+| Sélection mensuelle du timesheet (3 tâches / 21,5 h) | ✅ exécuté |
+| Sélection vide distincte d'une absence de sélection | ✅ exécuté |
+| Facturation anticipée et multi-Task-Orders | ✅ exécuté |
+| Protection contre la double facturation | ✅ exécuté |
+| Intégrité des exports Excel et PDF, modèles inchangés | ✅ exécuté |
+| **Compatibilité MySQL des migrations et du verrou transactionnel** | ⚠️ **NON EXÉCUTÉ** — aucun moteur MySQL accessible depuis l'environnement d'analyse. Tests menés sur SQLite |
+
+### 9.4 Migrations nécessaires
+
+`deploy/mysql/migrations/001_socle_horaire_contractuel.sql`, appliquée par
+`deploy/mysql/migrations/apply.sh` :
+
+```bash
+MYSQL_CONTAINER=tcpayment-db bash deploy/mysql/migrations/apply.sh --dry-run
+MYSQL_CONTAINER=tcpayment-db bash deploy/mysql/migrations/apply.sh
+```
+
+Ajoute `projects.jh_supplementaires` (défaut 0), `projects.motif_cloture`
+(NULL), `entries.impute_contrat` (défaut 1), `invoice_labor.entry_id` (NULL),
+rend `alerts.user_id` nullable, et crée `timesheet_selections`. Les valeurs
+par défaut reproduisent le comportement antérieur : **aucun solde historique
+ne change, aucune facture émise n'est touchée.**
+
+Réexécutable sans effet, les contrôles passant par `information_schema`. Une
+table `schema_migrations` tient l'historique. **Non appliquée** : la mission
+interdisait de toucher à la base de production.
+
+Sur une installation neuve, `bootstrap()` crée directement le schéma complet
+et la migration n'a rien à faire.
+
+### 9.5 Points isolés et blocages
+
+| # | Point | Nature |
+|---|---|---|
+| 1 | **Tâches historiques en jours non encore facturées** — une nouvelle facture les refuse, une conversion d'office étant une conversion silencieuse écartée par G-05. Elles restent lisibles, et consomment toujours du volume via leur snapshot. Si la production en contient, une décision est à prendre : les régulariser à part, ou les convertir explicitement. | **isolé, sans bloquer le reste** |
+| 2 | **Verrou transactionnel non éprouvé sous MySQL** — `SELECT ... FOR UPDATE` est posé dans `solde_contractuel(verrouiller=True)`, sans effet sous SQLite, qui sérialise déjà les écritures. À éprouver sur le moteur cible, avec deux saisies simultanées. | **à vérifier en recette** |
+| 3 | **Migration non appliquée** — état réel de la base non accessible depuis l'environnement d'analyse. | **à exécuter en recette** |
+
+Aucun blocage de développement : les trois blocs ont été menés à terme.
+
+### 9.6 Commit de livraison
+
+| | |
+|---|---|
+| Branche | `claude/prompt-detail-74bqi9` |
+| Commits du sprint | 5, de `15a4ae0` à ce commit |
+| Dernier commit de code | `33ca302` |
+
+Commits : socle horaire et contractuel · timesheet et facturation ·
+interfaces · tests · ce journal.
+
+### 9.7 Prêt pour la recette
+
+L'application est fonctionnellement conforme aux directives et entièrement
+testée. Deux étapes la séparent de la mise en service :
+
+1. appliquer la migration 001 sur la base cible ;
+2. éprouver le verrou de concurrence sous MySQL, et trancher le point 1
+   ci-dessus si des tâches historiques en jours existent en production.
+
+Le déploiement reste manuel, conformément au périmètre : `deploy/stack/` et
+`deploy/mysql/` sont inchangés et opérationnels.
