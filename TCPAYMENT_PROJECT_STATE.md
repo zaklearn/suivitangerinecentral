@@ -411,3 +411,79 @@ testée. Deux étapes la séparent de la mise en service :
 
 Le déploiement reste manuel, conformément au périmètre : `deploy/stack/` et
 `deploy/mysql/` sont inchangés et opérationnels.
+
+---
+
+## 10. Hotfix V2 avant recette (29/11/2026)
+
+Quatre écarts relevés par la revue du code sur `739aa19`, tous corrigés.
+
+| ID | Écart | Correctif |
+|---|---|---|
+| HF-01 | G-01 appliqué à moitié : deux champs de tarif indépendants, et tarifs stockés sur 2 décimales — un TJM de 333 donnait 332,96 USD pour 8 h | Type `TAUX = Numeric(14,6)` sur `users.tjm_heure`, `entries.taux_applique`, `invoice_labor.taux` ; `tarif_horaire_propose()` = TJM / 8 sans arrondi, pré-rempli et personnalisable ; format `"$"#,##0.00##` sur la colonne Rate |
+| HF-02 | `FOR UPDATE` sur le projet suivi d'une agrégation ordinaire : sous MySQL REPEATABLE READ, celle-ci reste servie depuis l'instantané de la transaction | `heures_consommees_projet(verrouiller=True)` lit les tâches en `FOR UPDATE` et somme en Python ; `solde_contractuel()` relit le projet après verrouillage ; `accorder_jh_supplementaires()` suit la même discipline |
+| HF-03 | `attacher_entrees()` écrivait au fil de la boucle, sans verrou ni atomicité ; `creer_brouillon()` laissait un brouillon parasite ; la reprise sur conflit de numérotation annulait toute la transaction | Lecture en `FOR UPDATE` par identifiants triés, contrôle complet avant toute écriture ; points de reprise sur la création de brouillon et sur l'attribution du numéro ; `emettre()` rejoue les contrôles d'éligibilité |
+| HF-04 | `apply.sh --dry-run` créait `schema_migrations` | Mode strictement en lecture seule, y compris sans la table : sa présence est consultée dans `information_schema` |
+
+### 10.1 Précision des tarifs
+
+Un TJM à deux décimales divisé par 8 compte au plus cinq décimales
+(1/800 = 0,00125) : six suffisent toujours. Les colonnes de **montant**
+restent au centime — seul le montant final est arrondi, jamais le tarif en
+amont.
+
+Test obligatoire du hotfix, exécuté : **TJM 333 USD → tarif 41,625 USD →
+8 heures = 333,00 USD**, concordant en base, dans le classeur Excel et dans
+le PDF. Les modèles Excel restent binairement inchangés.
+
+### 10.2 Tests
+
+**186 cas, tous exécutés et au vert**, dont 18 ajoutés sur ces quatre points.
+
+| Vérification | Résultat |
+|---|---|
+| TJM 333 → 41,625 → 8 h = 333,00 (base, Excel, PDF) | ✅ exécuté |
+| Précision du tarif conservée à l'aller-retour en base | ✅ exécuté |
+| `FOR UPDATE` présent sur le projet **et** sur l'agrégation, sous dialecte MySQL | ✅ exécuté |
+| Propagation du verrou jusqu'à l'agrégation | ✅ exécuté |
+| Rattachement refusé ne laisse rien de partiel | ✅ exécuté |
+| Brouillon échoué ne laisse aucune facture | ✅ exécuté |
+| Tâche non rattachable à deux factures | ✅ exécuté |
+| Émission recontrôlant un brouillon modifié | ✅ exécuté |
+| Conflit de numérotation sans perte des lignes figées ni du statut | ✅ exécuté |
+| `--dry-run` strictement en lecture seule, journal absent compris | ✅ exécuté (docker et mysql simulés) |
+| Migrations sans syntaxe MariaDB ni instruction destructrice | ✅ exécuté |
+| **Concurrence réelle sous MySQL : 3 h restantes, deux saisies simultanées de 2 h** | ⚠️ **NON EXÉCUTÉ** — SQLite sérialise déjà les écritures et traite `FOR UPDATE` comme un no-op ; aucun moteur MySQL accessible. Le SQL émis est vérifié, le comportement reste à éprouver en recette |
+
+### 10.3 Migrations
+
+`001_socle_horaire_contractuel.sql` puis `002_precision_tarif_horaire.sql`,
+toutes deux réexécutables et sans instruction destructrice. Élargir une
+précision laisse les valeurs intactes : `41.62` devient `41.620000`, et les
+factures émises conservent exactement leurs montants.
+
+```bash
+MYSQL_CONTAINER=tcpayment-db bash deploy/mysql/migrations/apply.sh --dry-run
+MYSQL_CONTAINER=tcpayment-db bash deploy/mysql/migrations/apply.sh
+```
+
+**Non appliquées** : la mission interdisait de toucher à la production.
+
+### 10.4 Blocages
+
+Aucun blocage de développement. Deux points restent à éprouver en recette, sur
+le moteur cible :
+
+1. le scénario de concurrence contractuelle (deux saisies simultanées) ;
+2. l'application des migrations 001 et 002.
+
+Le point isolé du sprint précédent reste ouvert : les tâches historiques
+exprimées en jours et non encore facturées sont refusées sur une nouvelle
+facture, une conversion d'office étant écartée par G-05.
+
+### 10.5 Commit de livraison
+
+| | |
+|---|---|
+| Branche | `claude/prompt-detail-74bqi9` |
+| Commit du hotfix | `c18531b` |
