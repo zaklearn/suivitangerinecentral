@@ -1,0 +1,20 @@
+# Ce fichier doit rester à la racine du dépôt : Docker ne lit le .dockerignore
+# qu'à la racine du contexte de build, et le contexte est le dépôt entier
+# (voir deploy/app/docker-compose.yml).
+.git
+.github
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.venv
+venv
+tests
+deploy
+exports
+*.db
+*.pem
+
+# Jamais dans l'image : les secrets sont montés au démarrage, en lecture seule.
+.streamlit/secrets.toml

@@ -11,3 +11,8 @@ venv/
 # Sorties locales
 *.db
 exports/
+
+# Déploiement : la configuration locale et les secrets ne sont jamais versionnés
+deploy/app/.env
+deploy/**/secrets.toml
+!deploy/mysql/secrets.toml.hbnfactory.example
