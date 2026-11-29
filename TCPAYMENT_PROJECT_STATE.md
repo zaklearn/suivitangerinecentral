@@ -1,0 +1,285 @@
+# TCPAYMENT — État du projet (HBNFACTORY)
+
+App **Timesheet & Facturation** pour Tangerine Central, LLC · `https://tcpayment.hbnfactory.cloud`
+Dépôt : `zaklearn/suivitangerinecentral`, branche `claude/prompt-detail-74bqi9`
+Plateforme cible : `/opt/hbnfactory/platforms/tcpayment/`
+Usage : remplacement de deux fichiers Excel (Timesheet + Invoice) par une app
+multi-utilisateurs — saisie par expert, calcul via TJM, génération du timesheet
+et de la facture **au format identique aux modèles d'origine**, PDF, dashboard,
+supervision des jours consommés.
+
+---
+
+## 1. Développement initial (11/10/2026)
+
+Huit modules livrés depuis un dépôt vide, d'après le cahier des charges
+`prompts_techniques_timesheet_facturation.md`.
+
+| Module | Objet | Fichiers |
+|---|---|---|
+| M6 | Socle données : 11 tables ORM, 5 règles d'intégrité | `core/models.py`, `db.py`, `integrity.py` |
+| M1 | Auth bcrypt coût 12, matrice de permissions, cloisonnement | `core/security.py`, `auth.py`, `audit.py` |
+| M2 | Configuration : paramètres, projets, allocations, livrables | `core/config_service.py` |
+| M3 | Saisie des entrées, verrouillage des entrées facturées | `core/entries_service.py` |
+| M4 | Timesheet Excel par remplissage du modèle | `core/timesheet_export.py` |
+| M5 | Facturation : cycle de vie, Excel + PDF | `core/invoice_service.py`, `invoice_export.py` |
+| M7 | Dashboard Plotly, agrégations en SQL | `core/metrics_service.py` |
+| M8 | Supervision, seuils, alertes, demandes d'extras | `core/alerts_service.py` |
+
+**Décisions verrouillées** : MySQL · jour **ou** heure sans conversion en
+facturation · TJM par expert figé en snapshot · USD · rendu Excel identique par
+remplissage du fichier-modèle · option C (conversion jours→heures figée sur
+l'entrée, pour l'affichage et le KPI seulement) · une ligne LABOR par entrée.
+
+### 1.1 Trois formules fausses dans le modèle de facture
+
+Le modèle fourni produisait, tel quel, une facture **arithmétiquement
+incorrecte**. Constaté en PDF avant correction : `Hours 8 × Rate $100 = $750`,
+montant ODC vide, **Total $4 700 au lieu de $2 500**.
+
+| Cellule | Défaut du modèle | Conséquence | Correctif |
+|---|---|---|---|
+| `G27:G29` | référence `InvoiceDetails[[#This Row],[Hours]]`, hors du tableau LABOR | montant ODC vide | `=E{r}*F{r}` |
+| `G30` | `SUM(InvoiceDetails[Amount])`, colonne du tableau **LABOR** | sous-total ODC = sous-total LABOR, donc `Total` comptait le labor deux fois | somme de la plage ODC réelle |
+| colonne `Hours`/`Units` | format `0` | une quantité de 7,5 s'affichait « 8 » en regard d'un montant calculé sur 7,5 | format `#,##0.##` |
+
+Le premier point était signalé par le cahier des charges ; **les deux autres
+ont été trouvés en inspectant le modèle**. Chacun a son test de non-régression.
+
+### 1.2 Écart assumé par rapport au modèle de timesheet
+
+La colonne `Date` est au format `General` dans le modèle : une date y
+apparaîtrait en numéro de série. Un format `mm/dd/yyyy` est donc posé sur les
+cellules de données. **C'est la seule différence de style mesurée** —
+`test_fidelite_de_style` compare police, graisse, fond, bordures, alignement,
+retour à la ligne et format de nombre de chaque cellule, débordement inclus, et
+exige zéro écart.
+
+### 1.3 Point de schéma ajouté
+
+Le cahier des charges demandait un numéro `{prefixe}-{AAAA}-{seq}` avec une
+séquence **par expert** et `invoices.numero` UNIQUE : trois exigences
+incompatibles, deux experts obtenant le même numéro la même année. D'où
+`users.code_facture` et `config.mode_numerotation`, avec deux modes :
+`par_expert` (`TC-ZBH-2026-001`, retenu) et `globale` (forme littérale du
+cahier des charges).
+
+---
+
+## 2. Constats VPS (29/11/2026, `deploy/mysql/00_inspect.sh`)
+
+| Point | Résultat |
+|---|---|
+| Hôte | `srv2158131` · 1 vCPU · **3,8 Gio RAM, 1,4 Gio disponible** · swap 2 Gio · disque 48 Go à 66 % |
+| Traefik | `hbn-core-proxy-traefik-1` v3.7.19, seul sur 80/443, réseaux `hbn-proxy` + `hbn-socket` |
+| Resolver ACME | **`le`** (et non `letsencrypt`), défi HTTP sur l'entryPoint `web` |
+| entryPoints | `web:80` → redirection permanente vers `websecure:443` |
+| Middleware partagé | `hbn-secure-headers@file`, déjà appliqué au routeur `tangerine` |
+| Bases présentes | `gestcom-db` **MariaDB 11.4.13** (Dolibarr) · `paie-db` **MySQL 8.4.13** · `hbn-portfolio-db-1` **MySQL 8.4.13** |
+| Ports des bases | aucun publié — toutes privées |
+| Pare-feu | `ufw` **inactif** |
+| En attente | redémarrage noyau requis |
+
+**La détection automatique du script avait retenu `gestcom-db`, donc du
+MariaDB — la mauvaise base.** Il n'y a pas « un » MySQL sur ce VPS mais trois
+instances, chacune rattachée à une plateforme.
+
+---
+
+## 3. Architecture retenue (29/11/2026)
+
+| | |
+|---|---|
+| Hébergement | VPS, pile Docker `hbn-tcpayment`, derrière le Traefik existant |
+| URL | `https://tcpayment.hbnfactory.cloud` |
+| Base | MySQL 8.4 **dédiée** (`tcpayment-db`), réseau `internal`, aucun port publié |
+| TLS du lien base | `ssl_mode = "disabled"` — le trafic ne quitte pas la pile |
+| PDF | LibreOffice 24.2 dans l'image de l'app |
+
+### 3.1 Pourquoi quitter Streamlit Community Cloud
+
+1. **Le port MySQL aurait dû être ouvert à tout Internet.** Streamlit Cloud ne
+   publie aucune plage d'adresses de sortie stable : il n'y a rien à
+   restreindre dans un pare-feu, la règle serait `from any`, et la seule
+   défense resterait le mot de passe.
+2. **La génération PDF y est hors d'atteinte** — LibreOffice absent, app
+   limitée à ~1 Go. C'est ce qui avait motivé l'ajout de `reportlab` et
+   `fpdf2` dans `requirements.txt`, que **aucune ligne de code n'utilisait** ;
+   retirés depuis.
+3. **Traefik ne peut pas servir d'intermédiaire TLS pour MySQL**, dont le
+   protocole démarre en clair avant de basculer, à la manière d'un STARTTLS.
+
+L'option écartée reste documentée dans
+`deploy/mysql/optionA-exposition-publique.md`.
+
+### 3.2 Base dédiée plutôt que partagée
+
+Loger `suivi_tangerine` dans `paie-db` n'aurait rien coûté en mémoire, mais
+aurait couplé deux projets sans rapport — une restauration de l'une touchant
+l'autre. **Base dédiée retenue** (décision du 29/11), conforme à la convention
+« une plateforme, une pile » du VPS. La contrepartie est la mémoire, d'où le
+dimensionnement ci-dessous.
+
+### 3.3 Dimensionnement mémoire — mesuré, non estimé
+
+| Poste | Mesuré | Limite posée |
+|---|---|---|
+| Pile Python (streamlit, pandas, plotly, SQLAlchemy, l'app) | **173 Mo** | — |
+| LibreOffice, pic pendant une conversion PDF | **149 Mo** (transitoire) | — |
+| Conteneur app | ~380 Mo au plus fort | `mem_limit: 640m` |
+| Conteneur MySQL réglé serré | ~200 Mo attendus · **196,5 Mo constatés (61 %)** | `mem_limit: 320m` |
+| **Total** | | **960 Mo** sur 1 434 disponibles |
+
+`deploy/stack/mysql/my.cnf` coupe `performance_schema`, qui réservait à lui
+seul 150 à 250 Mo pour une instrumentation sans usage ici, et ramène le buffer
+pool InnoDB à 64 Mo.
+
+Autre vérification qui a allégé l'image : **la JRE est inutile** à la
+conversion `xlsx → pdf`. Testé en neutralisant `java` — la conversion aboutit
+et recalcule toutes les formules (sous-total LABOR, sous-total ODC, total net
+justes). `--no-install-recommends` épargne ~200 Mo.
+
+### 3.4 Arborescence
+
+```
+/opt/hbnfactory/platforms/tcpayment/
+├── app/          clone git — mis à jour par git pull, jamais modifié à la main
+├── .env          nommage, sans aucun secret                            0640
+├── secrets/      db_root_password, db_app_password, secrets.toml       0700/0600
+├── data/mysql/   données de la base                                    0700
+└── backups/      dumps quotidiens
+```
+
+`secrets/` et `data/` sont **hors du clone** : aucune opération git ne peut les
+atteindre. Les mots de passe de la base ne sont connus de personne —
+`bootstrap-secrets.sh` écrit le même secret dans le fichier que lit MySQL et
+dans le TOML que lit l'app, ce qui exclut toute recopie manuelle et donc toute
+divergence.
+
+---
+
+## 4. Modification du code applicatif
+
+`core/db.py` reçoit un `ssl_mode` explicite (`disabled` / `require` /
+`verify-ca` / `verify-identity`). **Nécessaire, pas cosmétique** : vérifié dans
+le code de PyMySQL, passer un fichier CA active *aussi* la vérification du nom
+d'hôte par défaut — un certificat auto-signé MySQL, dont le CN ne porte aucun
+nom de domaine, ferait donc échouer la connexion sans `verify-ca` explicite.
+
+Défauts strictement rétrocompatibles : `verify-identity` si `ca_cert` est
+fourni, `disabled` sinon — exactement le comportement antérieur.
+
+L'URL de connexion passe par `URL.create`, qui échappe les caractères
+réservés : un mot de passe contenant `@ : / ? #` ne casse plus la connexion.
+
+MySQL 8.4 désactivant `mysql_native_password`, l'utilisateur est créé en
+`caching_sha2_password`, que PyMySQL gère hors TLS par échange de clé RSA —
+vérifié dans son code.
+
+---
+
+## 5. Défauts trouvés par les tests
+
+Six, tous corrigés et couverts.
+
+| Phase | Défaut | Conséquence s'il était passé |
+|---|---|---|
+| Dév. | `labor_lines` non synchronisée après émission | facture générée **sans ses lignes LABOR** |
+| Dév. | Renumérotation ODC sur collection périmée | items `1, 3` au lieu de `1, 2` |
+| Dév. | `unmerge_cells` effaçait le contenu déplacé par `insert_rows` | **ligne de signature disparue** en cas de débordement |
+| Déploi. | Générateur de mots de passe : `tr … \| head -c 32` → SIGPIPE + `pipefail` | **échec intermittent** — `secrets.toml` non produit une fois sur deux |
+| Déploi. | `&` dans un mot de passe interprété comme « texte trouvé » par bash 5.2 | SQL faux, mot de passe différent de celui saisi |
+| Déploi. | `backup.sh` cherchait `MYSQL_ROOT_PASSWORD`, la pile utilise `MYSQL_ROOT_PASSWORD_FILE` | **sauvegarde en échec au premier passage** |
+
+Le générateur a été revérifié sur **300 tirages consécutifs** sans échec,
+longueur et alphabet contrôlés. Les trois sources de mot de passe de
+`backup.sh` sont testées de bout en bout avec un `docker` et un `mysqldump`
+simulés.
+
+---
+
+## 6. Livrables
+
+| | |
+|---|---|
+| Fichiers suivis | 67 |
+| Lignes Python | 8 422 |
+| Tests | **133 fonctions, 153 cas, tous au vert** |
+| Scripts de déploiement | 20 fichiers sous `deploy/`, `shellcheck -S warning` sans aucun avertissement |
+| Commits | 15, dont 9 pour la phase de déploiement |
+
+### Couverture des tests
+
+| Fichier | Cas | Objet |
+|---|---|---|
+| `test_m5_facturation.py` | 28 | cycle de vie, numérotation, rendu, les 3 correctifs du modèle |
+| `test_m7_m8_supervision.py` | 21 | métriques SQL, seuils, alertes, demandes d'extras |
+| `test_db_connexion.py` | 18 | traduction des secrets en URL et `connect_args`, modes SSL |
+| `test_m2_m3_saisie.py` | 18 | config, allocations, saisie, verrouillage |
+| `test_m1_auth.py` | 16 | gate, rôles, cloisonnement, mots de passe |
+| `test_m4_timesheet.py` | 11 | fidélité de style, formule `SUBTOTAL`, débordement |
+| `test_m6_db_integrity.py` | 10 | bootstrap, snapshots, les 5 règles d'intégrité |
+| `test_app_smoke.py` | 8 | `app.py` réellement exécutée, les 8 écrans, gating par rôle |
+| `test_pdf.py` | 3 | PDF de bout en bout, montants relus dans le PDF |
+
+---
+
+## 7. Journal des opérations
+
+| Date | Opération | Résultat |
+|---|---|---|
+| 11/10 | Développement des 8 modules, 130 tests | ✅ |
+| 11/10 | Correction des 3 formules fausses du modèle de facture | ✅ vérifié en PDF |
+| 25/11 | `ssl_mode` dans `core/db.py`, URL échappée, 23 tests | ✅ |
+| 29/11 | Inspection du VPS | ✅ 2 suppositions corrigées |
+| 29/11 | Scripts de création de base, sauvegarde, restauration | ✅ |
+| 29/11 | Sous-domaine `tcpayment.hbnfactory.cloud` répercuté | ✅ |
+| 29/11 | Pile dédiée `deploy/stack/` dimensionnée sur mesures | ✅ |
+| 29/11 | Clone sur le VPS, build de l'image | ✅ 2 min, image construite |
+| 29/11 | Premier `up` | ⚠️ `tcpayment-db` sain (196 Mo), `tcpayment-app` en échec |
+| 29/11 | Diagnostic : `secrets.toml` absent côté hôte → Docker avait créé un **répertoire** à sa place | ✅ cause identifiée |
+| 29/11 | `create_host_path: false` + `preflight.sh` | ✅ poussé (`8788a1e`) |
+
+---
+
+## 8. État au 29/11/2026 et suite
+
+**Fait** : code complet et testé, pile de déploiement prête, image construite
+sur le VPS, base MySQL dédiée opérationnelle et dans son budget mémoire.
+
+**En cours** : réparation du premier démarrage. `secrets.toml` n'existait pas
+quand `docker compose up` a été lancé ; Docker crée alors un répertoire au lieu
+d'échouer, et l'app plante sur `IsADirectoryError`. `compose.yaml` interdit
+désormais cette création implicite sur les cinq fichiers montés, et
+`preflight.sh` détecte les répertoires déjà fabriqués.
+
+**Reste à faire**
+
+1. `$COMPOSE down`, `git pull`, puis `preflight.sh` pour le diagnostic exact.
+2. Retirer les répertoires créés par erreur, régénérer les secrets.
+3. Si `db_root_password` était lui aussi un répertoire, **vider
+   `data/mysql/`** : la base s'est initialisée avec un mot de passe root
+   inconnu. Sans perte, la base ne contient aucune saisie.
+4. Relancer `up -d --build`, puis le test de bout en bout : 11 tables, admin
+   avec `must_change_pwd = 1`, navigation bloquée jusqu'au changement, contrôle
+   d'intégrité, **et génération d'un PDF** — seul test qui prouve que
+   LibreOffice fonctionne dans le conteneur.
+5. Sauvegarde : installer `backup.sh`, configurer `RCLONE_REMOTE` ou
+   `SCP_TARGET`, poser le cron.
+6. Arrêter l'app Streamlit Cloud — **après** validation, pour garder un retour
+   arrière.
+
+**Points de vigilance propres à ce VPS**
+
+* Redémarrage noyau en attente : à faire **avant** de déployer, pour ne pas
+  confondre un incident de déploiement avec un effet du reboot.
+* `ufw` inactif : l'architecture retenue n'exige l'ouverture d'aucun port, mais
+  la machine n'a aucun pare-feu et 22/80/443 sont exposés. À traiter à part.
+* Cron `docker-image-prune` de 00:10 : `tcpayment-app:latest` reste référencée
+  par un conteneur en service, elle survit.
+* La base Aiven expire le 21/12/2026 — **rien à migrer**, elle est vide.
+
+**Question laissée ouverte** (sans effet sur les montants) : `E24`, le
+sous-total « Hours » du modèle de facture, additionne des heures et des jours,
+conséquence directe de la décision « aucune conversion en facturation ». Le
+laisser tel quel, ou le vider ?
