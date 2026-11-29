@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import openpyxl
 import pytest
+from sqlalchemy import select
 
 from core.entries_service import creer_entree
 from core.enums import ModeNumerotation, StatutFacture, TypeActivite, Unite
@@ -32,6 +33,7 @@ from core.invoice_service import (
     supprimer_odc,
 )
 from core.models import Entry, Invoice
+from core.timesheet_export import total_heures_attendu
 from core.xlsx_utils import TEMPLATES_DIR, charger_modele
 
 
@@ -137,8 +139,10 @@ def test_emission_fige_les_lignes_et_verrouille(db, jeu, facture_emise, entrees)
         assert facture.sous_total_labor == Decimal("3100.00")
         assert facture.total_net == Decimal("2850.00")
         assert [l.item for l in facture.labor_lines] == [1, 2, 3]
-        # Une ligne LABOR par entrée, sans regroupement.
-        assert sorted(float(l.quantite) for l in facture.labor_lines) == [2.0, 7.5, 7.5]
+        # Une ligne LABOR par entrée, sans regroupement, et en HEURES.
+        assert sorted(float(l.quantite) for l in facture.labor_lines) == [7.5, 7.5, 16.0]
+        # L'identifiant source est conservé pour le rapprochement (CF-09).
+        assert sorted(l.entry_id for l in facture.labor_lines) == sorted(entrees)
         assert all(session.get(Entry, eid).invoice_id == facture_emise for eid in entrees)
 
 
@@ -402,3 +406,144 @@ def test_facture_inconnue(db):
     with db.get_session() as session:
         with pytest.raises(ValueError):
             generer_facture(session, 9999)
+
+# --------------------------------------------------------------------------- #
+# Sprint de finalisation : facturation horaire, flexible et rapprochée
+# --------------------------------------------------------------------------- #
+def test_facturation_anticipee_et_multi_task_orders(db, jeu, entrees):
+    """Deux factures dans le mois, dont une couvrant deux Task Orders (G-11)."""
+    with db.get_session() as session:
+        _, erreurs = creer_entree(
+            session, jeu["expert"], jeu["expert"], jeu["projet_b"], date(2026, 10, 20),
+            Unite.HEURE, Decimal("8"), TypeActivite.BD, note_livrable="projet B",
+        )
+        assert not erreurs, erreurs
+
+    # Facture 1 : un seul Task Order, émise avant la fin du mois.
+    with db.get_session() as session:
+        # Période courte : seules les deux premières tâches du projet.
+        elig = entrees_facturables(
+            session, jeu["expert"], date(2026, 10, 1), date(2026, 10, 2),
+            [jeu["projet"]],
+        )
+        assert len(elig) == 2 and all(e.project_id == jeu["projet"] for e in elig)
+        f1, erreurs = creer_brouillon(
+            session, jeu["expert"], jeu["expert"], date(2026, 10, 1),
+            date(2026, 10, 2), [e.id for e in elig],
+        )
+        assert not erreurs, erreurs
+        id1 = f1.id
+    with db.get_session() as session:
+        facture, erreurs = emettre(session, jeu["expert"], id1, date(2026, 10, 15))
+        assert not erreurs, erreurs
+        assert facture.numero == "TC-JD-2026-001"
+
+    # Facture 2 : le reste, qui couvre les deux Task Orders.
+    with db.get_session() as session:
+        reste = entrees_facturables(session, jeu["expert"])
+        assert len({e.project_id for e in reste}) == 2
+        f2, erreurs = creer_brouillon(
+            session, jeu["expert"], jeu["expert"], date(2026, 10, 1),
+            date(2026, 10, 31), [e.id for e in reste],
+        )
+        assert not erreurs, erreurs
+        id2 = f2.id
+    with db.get_session() as session:
+        facture, erreurs = emettre(session, jeu["expert"], id2, date(2026, 10, 31))
+        assert not erreurs, erreurs
+        assert facture.numero == "TC-JD-2026-002"
+        assert len({l.projet for l in facture.labor_lines}) == 2
+
+    # Aucune double facturation, et le timesheet du mois reste complet.
+    with db.get_session() as session:
+        assert entrees_facturables(session, jeu["expert"]) == []
+        assert total_heures_attendu(session, jeu["expert"], 2026, 10) == Decimal("39.00")
+
+
+def test_lignes_labor_exclusivement_en_heures(db, jeu, entrees, facture_emise):
+    """Les lignes LABOR portent des heures, pas des jours (E11/E12)."""
+    with db.get_session() as session:
+        facture = session.get(Invoice, facture_emise)
+        lignes = sorted(facture.labor_lines, key=lambda l: l.item)
+        entrees_liees = {
+            e.id: e for e in session.scalars(
+                select(Entry).where(Entry.invoice_id == facture_emise)
+            )
+        }
+    for ligne in lignes:
+        entree = entrees_liees[ligne.entry_id]
+        assert Unite(entree.unite) is Unite.HEURE
+        assert Decimal(ligne.quantite) == Decimal(entree.quantite)
+        assert Decimal(ligne.taux) == Decimal(entree.taux_applique)
+        assert Decimal(ligne.montant) == Decimal(entree.montant)
+    # Le sous-total Hours du modèle additionne donc des heures homogènes.
+    assert sum(Decimal(l.quantite) for l in lignes) == Decimal("31")
+
+
+def test_rapprochement_avec_la_selection_du_timesheet(db, jeu, entrees, facture_emise):
+    """Les écarts entre tâches facturées et timesheet sont signalés (E06/E24)."""
+    from core.invoice_service import rapprochement_timesheet
+    from core.timesheet_export import generer_timesheet
+
+    # Aucun timesheet encore généré.
+    with db.get_session() as session:
+        rap = rapprochement_timesheet(session, facture_emise)
+        assert len(rap) == 1
+        assert rap[0]["statut"] == "sans_selection"
+        assert rap[0]["nb_facturees"] == 3
+
+    # Timesheet partiel : une tâche facturée en est absente.
+    with db.get_session() as session:
+        generer_timesheet(
+            session, jeu["expert"], 2026, 10,
+            entry_ids=entrees[:2], auteur_id=jeu["expert"], memoriser=True,
+        )
+    with db.get_session() as session:
+        rap = rapprochement_timesheet(session, facture_emise)
+        assert rap[0]["statut"] == "ecart"
+        assert rap[0]["entrees_absentes_du_timesheet"] == [entrees[2]]
+
+    # Timesheet complet : plus d'écart.
+    with db.get_session() as session:
+        generer_timesheet(
+            session, jeu["expert"], 2026, 10,
+            entry_ids=entrees, auteur_id=jeu["expert"], memoriser=True,
+        )
+    with db.get_session() as session:
+        rap = rapprochement_timesheet(session, facture_emise)
+        assert rap[0]["statut"] == "concordant"
+        assert rap[0]["entrees_absentes_du_timesheet"] == []
+
+
+def test_rattachement_hors_periode_refuse(db, jeu, entrees):
+    """La période de la facture est un contrôle métier, pas un filtre d'écran."""
+    with db.get_session() as session:
+        hors, erreurs = creer_entree(
+            session, jeu["expert"], jeu["expert"], jeu["projet"], date(2026, 11, 15),
+            Unite.HEURE, Decimal("4"), TypeActivite.FEDERAL,
+        )
+        assert not erreurs, erreurs
+        facture, erreurs = creer_brouillon(
+            session, jeu["expert"], jeu["expert"], date(2026, 10, 1), date(2026, 10, 31),
+        )
+        assert not erreurs, erreurs
+        erreurs = attacher_entrees(session, jeu["expert"], facture.id, [hors.id])
+        assert erreurs and "période" in erreurs[0]
+
+
+def test_duplication_d_une_tache(db, jeu, entrees):
+    """La duplication reprend l'imputation et consomme de nouveau le contrat."""
+    from core.entries_service import dupliquer_entree
+    from core.integrity import consommation_projet
+
+    with db.get_session() as session:
+        avant = consommation_projet(session, jeu["projet"])[0].heures_consommees
+        copie, erreurs = dupliquer_entree(
+            session, jeu["expert"], entrees[0], date(2026, 10, 25)
+        )
+        assert not erreurs, erreurs
+        assert copie.quantite == Decimal("7.5")
+        assert copie.impute_contrat is True
+    with db.get_session() as session:
+        apres = consommation_projet(session, jeu["projet"])[0].heures_consommees
+    assert apres == avant + Decimal("7.5")

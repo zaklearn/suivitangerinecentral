@@ -110,19 +110,34 @@ def test_allocation_non_supprimable_avec_entrees(db, jeu, entrees):
 
 
 def test_projet_avec_entrees_non_supprimable_mais_closable(db, jeu, entrees):
+    """La clôture exige un motif, et avertit avant d'aboutir (G-08/G-09)."""
+    from core.enums import MotifCloture
+
     with db.get_session() as session:
         assert projet_supprimable(session, jeu["projet"]) is False
-        assert avertissement_cloture(session, jeu["projet"]) is not None
+        avertissements = avertissement_cloture(session, jeu["projet"])
+        assert avertissements, "des entrées facturables non facturées doivent être signalées"
+
+        # Sans motif, la clôture est refusée avant même les avertissements.
         _, erreurs = modifier_projet(
             session, jeu["admin"], jeu["projet"], statut=StatutProjet.CLOS
         )
+        assert erreurs and "motif" in erreurs[0].lower()
+
+        # Avec motif mais sans forçage, les avertissements bloquent.
+        _, erreurs = modifier_projet(
+            session, jeu["admin"], jeu["projet"], statut=StatutProjet.CLOS,
+            motif_cloture=MotifCloture.ACHEVEMENT,
+        )
         assert erreurs, "la clôture doit avertir tant que des entrées ne sont pas facturées"
+
         projet, erreurs = modifier_projet(
             session, jeu["admin"], jeu["projet"], statut=StatutProjet.CLOS,
-            forcer_cloture=True,
+            motif_cloture=MotifCloture.ACHEVEMENT, forcer_cloture=True,
         )
         assert not erreurs
         assert StatutProjet(projet.statut) is StatutProjet.CLOS
+        assert MotifCloture(projet.motif_cloture) is MotifCloture.ACHEVEMENT
 
 
 # --------------------------------------------------------------------------- #
@@ -196,16 +211,20 @@ def test_edition_conserve_le_snapshot_sauf_demande(db, jeu, entrees):
         assert entree.montant == Decimal("1500.00")
 
 
-def test_changement_d_unite_reprend_le_tjm_et_le_snapshot(db, jeu, entrees):
-    """Passer de l'heure au jour rend le taux horaire caduc : il est repris."""
+def test_passage_en_jours_refuse(db, jeu, entrees):
+    """La saisie est exclusivement horaire : repasser en jours est refusé (G-01)."""
     with db.get_session() as session:
-        entree, erreurs = modifier_entree(
+        _, erreurs = modifier_entree(
             session, jeu["expert"], entrees[0], unite=Unite.JOUR, quantite=Decimal("1")
         )
-        assert not erreurs
-        assert entree.taux_applique == Decimal("800")
-        assert entree.heures_par_jour_snap == Decimal("8")
-        assert entree.montant == Decimal("800.00")
+        assert erreurs and "exclusivement en heures" in erreurs[0]
+
+    with db.get_session() as session:
+        _, erreurs = creer_entree(
+            session, jeu["expert"], jeu["expert"], jeu["projet"], date(2026, 10, 1),
+            Unite.JOUR, Decimal("1"), TypeActivite.FEDERAL,
+        )
+        assert erreurs and "exclusivement en heures" in erreurs[0]
 
 
 def test_entree_facturee_ni_modifiable_ni_supprimable(db, jeu, facture_emise, entrees):

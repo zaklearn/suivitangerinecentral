@@ -106,14 +106,21 @@ def jeu(db):
 
 @pytest.fixture()
 def entrees(db, jeu):
-    """Trois entrées facturables de l'expert : 7,5 h · 2 j · 7,5 h."""
+    """Trois tâches facturables de l'expert : 7,5 h · 16 h · 7,5 h.
+
+    La saisie est exclusivement horaire depuis le sprint de finalisation. Les
+    16 h remplacent les 2 jours d'avant : à tjm_heure = 100 contre
+    tjm_jour = 800, le montant est identique (1 600 USD), de même que les
+    heures du timesheet et les 2 JH consommés — les totaux attendus par les
+    tests ne changent donc pas.
+    """
     from core.entries_service import creer_entree
     from core.enums import TypeActivite, Unite
 
     ids = []
     with db.get_session() as session:
         for index, (unite, quantite) in enumerate(
-            [(Unite.HEURE, "7.5"), (Unite.JOUR, "2"), (Unite.HEURE, "7.5")]
+            [(Unite.HEURE, "7.5"), (Unite.HEURE, "16"), (Unite.HEURE, "7.5")]
         ):
             entree, erreurs = creer_entree(
                 session,

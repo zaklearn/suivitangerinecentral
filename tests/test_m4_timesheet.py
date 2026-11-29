@@ -95,18 +95,88 @@ def test_total_reste_une_formule_coherente(db, jeu, entrees):
     assert Decimal(str(somme)) == attendu
 
 
-def test_conversion_par_le_snapshot_et_non_la_config_courante(db, jeu, entrees):
-    """Changer heures_par_jour après coup ne change pas le timesheet."""
-    from core.config_service import maj_parametres
+def test_heures_reportees_telles_quelles(db, jeu, entrees):
+    """Les heures saisies sont reportées sans conversion ni réinterprétation.
+
+    Remplace l'ancien test de l'option C : `heures_par_jour` n'est plus un
+    paramètre réglable, et la saisie est exclusivement horaire.
+    """
+    ws = ouvrir_genere(db, jeu["expert"])[0].active
+    valeurs = [
+        ws.cell(row=LIGNE_PREMIERE_DONNEE + i, column=4).value for i in range(3)
+    ]
+    assert valeurs == [7.5, 16.0, 7.5]
+
+
+def test_selection_manuelle_des_taches(db, jeu, entrees):
+    """Seules les tâches retenues sont exportées, et la sélection est mémorisée."""
+    from core.timesheet_export import selection_memorisee
+
+    retenus = [entrees[0], entrees[2]]
+    with db.get_session() as session:
+        assert selection_memorisee(session, jeu["expert"], 2026, 10) is None
+        attendu = total_heures_attendu(session, jeu["expert"], 2026, 10, retenus)
+        flux, _ = generer_timesheet(
+            session, jeu["expert"], 2026, 10,
+            entry_ids=retenus, auteur_id=jeu["expert"], memoriser=True,
+        )
+    assert attendu == Decimal("15.00")
+
+    ws = openpyxl.load_workbook(flux).active
+    valeurs = [
+        ws.cell(row=r, column=4).value
+        for r in range(LIGNE_PREMIERE_DONNEE, LIGNE_TOTAL)
+        if ws.cell(row=r, column=4).value is not None
+    ]
+    assert valeurs == [7.5, 7.5]
+    # La formule du total est préservée, et la fidélité du modèle avec elle.
+    assert ws.cell(row=LIGNE_TOTAL, column=4).value == "=SUBTOTAL(109,D9:D39)"
 
     with db.get_session() as session:
-        maj_parametres(
-            session, jeu["admin"], heures_par_jour=Decimal("6"),
-            seuil_alerte_pct=80, seuil_critique_pct=95, prefixe_facture="TC",
+        assert selection_memorisee(session, jeu["expert"], 2026, 10) == sorted(retenus)
+
+
+def test_selection_controlee_cote_service(db, jeu, entrees):
+    """Une tâche d'un autre expert ou d'un autre mois est refusée."""
+    with db.get_session() as session:
+        autre, erreurs = creer_entree(
+            session, jeu["autre"], jeu["autre"], jeu["projet"], date(2026, 10, 5),
+            Unite.HEURE, Decimal("3"), TypeActivite.FEDERAL,
         )
-    ws = ouvrir_genere(db, jeu["expert"])[0].active
-    # 2 jours restent convertis à 8 h/jour, le snapshot de l'entrée.
-    assert ws.cell(row=LIGNE_PREMIERE_DONNEE + 1, column=4).value == 16.0
+        assert not erreurs, erreurs
+        id_autre = autre.id
+
+    with db.get_session() as session:
+        with pytest.raises(ValueError, match="appartiennent pas"):
+            generer_timesheet(session, jeu["expert"], 2026, 10, entry_ids=[id_autre])
+        with pytest.raises(ValueError, match="appartiennent pas"):
+            generer_timesheet(session, jeu["expert"], 2026, 11, entry_ids=entrees)
+
+
+def test_selection_vide_distincte_d_une_absence(db, jeu, entrees):
+    """`[]` et `None` ne disent pas la même chose (D08)."""
+    from core.timesheet_export import enregistrer_selection, selection_memorisee
+
+    with db.get_session() as session:
+        assert selection_memorisee(session, jeu["expert"], 2026, 9) is None
+        assert enregistrer_selection(session, jeu["admin"], jeu["expert"], 2026, 9, []) == []
+    with db.get_session() as session:
+        assert selection_memorisee(session, jeu["expert"], 2026, 9) == []
+
+
+def test_selection_sans_effet_sur_la_consommation(db, jeu, entrees):
+    """Décocher une tâche l'exclut du document, pas du décompte contractuel."""
+    from core.integrity import consommation_projet
+
+    with db.get_session() as session:
+        avant = consommation_projet(session, jeu["projet"])[0].heures_consommees
+        generer_timesheet(
+            session, jeu["expert"], 2026, 10,
+            entry_ids=[entrees[0]], auteur_id=jeu["expert"], memoriser=True,
+        )
+    with db.get_session() as session:
+        apres = consommation_projet(session, jeu["projet"])[0].heures_consommees
+    assert avant == apres == Decimal("31")
 
 
 def test_toute_l_activite_est_reportee(db, jeu, entrees):
