@@ -19,8 +19,11 @@ from io import BytesIO
 
 from sqlalchemy.orm import Session
 
+from sqlalchemy import select
+
+from core.audit import journaliser
 from core.entries_service import lister_entrees
-from core.models import User
+from core.models import Entry, TimesheetSelection, User
 from core.xlsx_utils import charger_modele, inserer_lignes, vers_bytes, vider_cellules
 
 MODELE = "timesheet_template.xlsx"
@@ -60,18 +63,146 @@ def nom_fichier_timesheet(nom_expert: str, annee: int, mois: int, extension: str
     return f"Timesheet_{propre}_{annee:04d}-{mois:02d}.{extension}"
 
 
-def generer_timesheet(session: Session, user_id: int, annee: int, mois: int) -> tuple[BytesIO, str]:
+
+# --------------------------------------------------------------------------- #
+# Sélection mensuelle des tâches (CF-07 / CF-08)
+# --------------------------------------------------------------------------- #
+def selection_memorisee(
+    session: Session, user_id: int, annee: int, mois: int
+) -> list[int] | None:
+    """Dernière sélection enregistrée pour ce mois, ou `None`.
+
+    Trois réponses distinctes, et la distinction compte :
+      * `None` — aucune sélection n'a jamais été enregistrée ;
+      * `[]`   — une sélection a été enregistrée, et elle est vide ;
+      * liste  — les identifiants retenus.
+    """
+    lignes = list(
+        session.scalars(
+            select(TimesheetSelection).where(
+                TimesheetSelection.user_id == user_id,
+                TimesheetSelection.annee == annee,
+                TimesheetSelection.mois == mois,
+            )
+        )
+    )
+    if not lignes:
+        return None
+    return sorted(l.entry_id for l in lignes if l.entry_id is not None)
+
+
+def valider_selection(
+    session: Session, user_id: int, annee: int, mois: int, entry_ids: list[int]
+) -> tuple[list[int], list[str]]:
+    """Vérifie que les identifiants appartiennent bien à l'expert et au mois.
+
+    Contrôle côté service, et non dans l'interface : une liste reçue ne
+    peut pas désigner les tâches d'un autre expert ni d'un autre mois.
+    """
+    autorises = {
+        e.id for e in lister_entrees(session, user_id=user_id, annee=annee, mois=mois)
+    }
+    demandes = {int(i) for i in entry_ids}
+    intrus = sorted(demandes - autorises)
+    if intrus:
+        return [], [
+            "Ces tâches n'appartiennent pas à cet expert pour ce mois : "
+            + ", ".join(f"#{i}" for i in intrus)
+        ]
+    return sorted(demandes), []
+
+
+def enregistrer_selection(
+    session: Session,
+    auteur_id: int | None,
+    user_id: int,
+    annee: int,
+    mois: int,
+    entry_ids: list[int],
+) -> list[str]:
+    """Mémorise la sélection du mois, en remplaçant la précédente.
+
+    Une sélection vide est matérialisée par une ligne à `entry_id` nul, ce
+    qui la distingue d'une absence de sélection.
+    """
+    retenus, erreurs = valider_selection(session, user_id, annee, mois, entry_ids)
+    if erreurs:
+        return erreurs
+
+    for ancienne in session.scalars(
+        select(TimesheetSelection).where(
+            TimesheetSelection.user_id == user_id,
+            TimesheetSelection.annee == annee,
+            TimesheetSelection.mois == mois,
+        )
+    ):
+        session.delete(ancienne)
+    session.flush()
+
+    if retenus:
+        for entry_id in retenus:
+            session.add(
+                TimesheetSelection(
+                    user_id=user_id, annee=annee, mois=mois, entry_id=entry_id
+                )
+            )
+    else:
+        session.add(
+            TimesheetSelection(user_id=user_id, annee=annee, mois=mois, entry_id=None)
+        )
+    session.flush()
+    journaliser(
+        session, auteur_id, "timesheet_selection", "users", user_id,
+        {"annee": annee, "mois": mois, "nb_taches": len(retenus), "entry_ids": retenus},
+    )
+    return []
+
+
+def taches_du_mois(session: Session, user_id: int, annee: int, mois: int) -> list[Entry]:
+    """Tâches du mois, dans l'ordre d'export."""
+    return lister_entrees(session, user_id=user_id, annee=annee, mois=mois)
+
+def generer_timesheet(
+    session: Session,
+    user_id: int,
+    annee: int,
+    mois: int,
+    entry_ids: list[int] | None = None,
+    auteur_id: int | None = None,
+    memoriser: bool = False,
+) -> tuple[BytesIO, str]:
     """Produit le timesheet d'un expert pour un mois.
 
-    Toute l'activité du mois est reportée — federal, non-federal, admin et
-    business development, facturable ou non : le modèle est un *effort record*,
-    pas un relevé de facturation.
+    Sans `entry_ids`, toute l'activité du mois est reportée — federal,
+    non-federal, admin et business development, facturable ou non : le
+    modèle est un *effort record*, pas un relevé de facturation.
+
+    Avec `entry_ids`, seules ces tâches sont exportées, après vérification
+    qu'elles appartiennent bien à cet expert et à ce mois (CF-07). La
+    sélection n'a aucun effet sur la consommation contractuelle, qui se
+    calcule depuis les tâches enregistrées.
+
+    `memoriser` enregistre la sélection pour le rapprochement ultérieur avec
+    les factures (CF-08), ce qui rend aussi la régénération déterministe.
     """
     expert = session.get(User, user_id)
     if expert is None:
         raise ValueError(f"expert inconnu : {user_id}")
 
     entrees = lister_entrees(session, user_id=user_id, annee=annee, mois=mois)
+    if entry_ids is not None:
+        retenus, erreurs = valider_selection(session, user_id, annee, mois, entry_ids)
+        if erreurs:
+            raise ValueError(erreurs[0])
+        garde = set(retenus)
+        entrees = [e for e in entrees if e.id in garde]
+        if memoriser:
+            erreurs = enregistrer_selection(
+                session, auteur_id, user_id, annee, mois, retenus
+            )
+            if erreurs:
+                raise ValueError(erreurs[0])
+
 
     workbook = charger_modele(MODELE)
     ws = workbook.active
@@ -118,9 +249,21 @@ def generer_timesheet(session: Session, user_id: int, annee: int, mois: int) -> 
     return vers_bytes(workbook), nom_fichier_timesheet(expert.nom, annee, mois)
 
 
-def total_heures_attendu(session: Session, user_id: int, annee: int, mois: int) -> Decimal:
-    """Σ des heures timesheet du mois — contrôle du total calculé par Excel."""
+def total_heures_attendu(
+    session: Session,
+    user_id: int,
+    annee: int,
+    mois: int,
+    entry_ids: list[int] | None = None,
+) -> Decimal:
+    """Somme des heures du mois, ou de la seule sélection fournie.
+
+    Sert de contrôle du total que calcule Excel : les deux doivent coïncider.
+    """
     entrees = lister_entrees(session, user_id=user_id, annee=annee, mois=mois)
+    if entry_ids is not None:
+        garde = {int(i) for i in entry_ids}
+        entrees = [e for e in entrees if e.id in garde]
     return sum((e.heures_timesheet for e in entrees), Decimal("0")).quantize(Decimal("0.01"))
 
 

@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from core.audit import journaliser
 from core.db import get_config
-from core.enums import ModeNumerotation, StatutFacture
+from core.enums import ModeNumerotation, StatutFacture, Unite
 from core.integrity import arrondi_money
 from core.models import Entry, Invoice, InvoiceLabor, InvoiceOdc, Project, User
 
@@ -189,6 +189,28 @@ def attacher_entrees(
             return [f"L'entrée {entry_id} est marquée non facturable."]
         if entry.invoice_id not in (None, invoice_id):
             return [f"L'entrée {entry_id} est déjà rattachée à une autre facture."]
+        # Les nouvelles factures sont exclusivement horaires : une tâche
+        # historique en jours ne peut pas y figurer sans conversion, et une
+        # conversion silencieuse est écartée (G-05). Les factures déjà émises
+        # qui en contiennent ne sont pas touchées.
+        if Unite(entry.unite) is not Unite.HEURE:
+            return [
+                f"L'entrée {entry_id} est exprimée en jours : les nouvelles "
+                "factures sont exclusivement horaires. Cette tâche historique "
+                "doit être régularisée à part."
+            ]
+        # La période de la facture, quand elle est renseignée, est un contrôle
+        # métier et non un simple filtre d'affichage.
+        if facture.periode_debut and entry.date_entry < facture.periode_debut:
+            return [
+                f"L'entrée {entry_id} du {entry.date_entry} précède le début "
+                f"de période de la facture ({facture.periode_debut})."
+            ]
+        if facture.periode_fin and entry.date_entry > facture.periode_fin:
+            return [
+                f"L'entrée {entry_id} du {entry.date_entry} dépasse la fin de "
+                f"période de la facture ({facture.periode_fin})."
+            ]
         entry.invoice_id = invoice_id
     session.flush()
     journaliser(
@@ -415,6 +437,10 @@ def emettre(
         facture.labor_lines.append(
             InvoiceLabor(
                 item=ligne["item"],
+                # Identifiant de la tâche d'origine, pour le rapprochement
+                # avec le timesheet (CF-09). La ligne reste figée : cet
+                # identifiant est une trace, pas une dépendance.
+                entry_id=ligne["entry_id"],
                 projet=ligne["projet"],
                 deliverable_output=ligne["deliverable_output"],
                 quantite=ligne["quantite"],
@@ -523,3 +549,53 @@ def lister_factures(
     if statut is not None:
         requete = requete.where(Invoice.statut == StatutFacture(statut))
     return list(session.scalars(requete))
+
+def rapprochement_timesheet(session: Session, invoice_id: int) -> list[dict]:
+    """Compare les tâches facturées à la dernière sélection de timesheet.
+
+    Pour chaque mois couvert par la facture, dit si les tâches facturées
+    figurent dans la sélection mensuelle retenue, et signale les écarts
+    (E06/E24). Purement informatif : la base reste la source de vérité, et
+    le classeur du timesheet n'est jamais lu.
+
+    `statut` par mois :
+      * `sans_selection`  — aucun timesheet n'a encore été généré ;
+      * `concordant`      — toutes les tâches facturées y figurent ;
+      * `ecart`           — certaines en sont absentes.
+    """
+    from core.timesheet_export import selection_memorisee
+
+    facture = session.get(Invoice, invoice_id)
+    if facture is None:
+        return []
+
+    entrees = list(
+        session.scalars(
+            select(Entry).where(Entry.invoice_id == invoice_id).order_by(Entry.date_entry)
+        )
+    )
+    par_mois: dict[tuple[int, int], list[Entry]] = {}
+    for entree in entrees:
+        par_mois.setdefault((entree.date_entry.year, entree.date_entry.month), []).append(entree)
+
+    resultat: list[dict] = []
+    for (annee, mois), lot in sorted(par_mois.items()):
+        selection = selection_memorisee(session, facture.user_id, annee, mois)
+        if selection is None:
+            statut, absentes = "sans_selection", []
+        else:
+            retenues = set(selection)
+            absentes = [e.id for e in lot if e.id not in retenues]
+            statut = "ecart" if absentes else "concordant"
+        resultat.append(
+            {
+                "annee": annee,
+                "mois": mois,
+                "periode": f"{annee:04d}-{mois:02d}",
+                "nb_facturees": len(lot),
+                "nb_selectionnees": None if selection is None else len(selection),
+                "statut": statut,
+                "entrees_absentes_du_timesheet": absentes,
+            }
+        )
+    return resultat
