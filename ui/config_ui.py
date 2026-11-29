@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from core.auth import require_action
 from core.config_service import (
+    accorder_jh_supplementaires,
     avertissement_cloture,
     creer_livrable,
     creer_projet,
@@ -19,7 +20,15 @@ from core.config_service import (
     supprimer_allocation,
 )
 from core.db import get_config, get_session
-from core.enums import ModeNumerotation, Role, StatutLivrable, StatutProjet
+from core.enums import (
+    HEURES_PAR_JOUR,
+    ModeNumerotation,
+    MotifCloture,
+    Role,
+    StatutLivrable,
+    StatutProjet,
+)
+from core.integrity import consommation_projet
 from core.models import Allocation, Project, User
 from ui.common import afficher_erreurs, nombre, tableau
 
@@ -120,31 +129,41 @@ def _parametres(auteur_id: int) -> None:
 def _projets(auteur_id: int) -> None:
     with get_session() as session:
         projets = list(session.scalars(select(Project).order_by(Project.nom)))
+        conso = {c.project_id: c for c in consommation_projet(session)}
         tableau(
             [
                 {
-                    "Projet": p.nom,
+                    "Task Order": p.nom,
                     "Numéro": p.numero or "—",
-                    "Client": p.client,
-                    "Budget (jours)": nombre(p.budget_jours),
+                    "JH initiaux": nombre(p.budget_jours),
+                    "JH accordés": nombre(p.jh_supplementaires),
+                    "JH autorisés": nombre(p.jh_autorises),
+                    "Heures autorisées": nombre(p.heures_autorisees),
+                    "Heures imputées": nombre(
+                        conso[p.id].heures_consommees if p.id in conso else 0
+                    ),
+                    "Heures restantes": nombre(
+                        conso[p.id].heures_restantes if p.id in conso else p.heures_autorisees
+                    ),
                     "Statut": str(p.statut),
-                    "Début": p.date_debut,
-                    "Fin": p.date_fin,
+                    "Motif clôture": str(p.motif_cloture) if p.motif_cloture else "—",
                 }
                 for p in projets
             ],
-            vide="Aucun projet.",
+            vide="Aucun Task Order.",
         )
         choix = {f"{p.nom} ({p.numero or 'sans numéro'})": p.id for p in projets}
 
     with st.expander("Créer un projet"):
         with st.form("creation_projet"):
             colonnes = st.columns(2)
-            nom = colonnes[0].text_input("Nom du projet")
+            nom = colonnes[0].text_input("Nom du Task Order")
             numero = colonnes[1].text_input("Project/Proposal Number")
             colonnes_budget = st.columns(3)
             budget = colonnes_budget[0].number_input(
-                "Budget (jours)", min_value=0.0, value=0.0, step=1.0
+                "Volume contractuel (JH)", min_value=0.0, value=0.0, step=1.0,
+                help=f"1 JH = {HEURES_PAR_JOUR} heures. Obligatoire pour toute "
+                     "saisie imputable au contrat.",
             )
             debut = colonnes_budget[1].date_input("Date de début", value=None)
             fin = colonnes_budget[2].date_input("Date de fin", value=None)
@@ -161,7 +180,8 @@ def _projets(auteur_id: int) -> None:
 
     if not choix:
         return
-    with st.expander("Modifier un projet"):
+    _octroi_jh(auteur_id, choix)
+    with st.expander("Modifier un Task Order"):
         libelle = st.selectbox("Projet", list(choix), key="config_projet_edit")
         project_id = choix[libelle]
         with get_session() as session:
@@ -171,10 +191,11 @@ def _projets(auteur_id: int) -> None:
                 "numero": projet.numero or "",
                 "budget": float(projet.budget_jours or 0),
                 "statut": StatutProjet(projet.statut),
+                "motif": MotifCloture(projet.motif_cloture) if projet.motif_cloture else None,
                 "debut": projet.date_debut,
                 "fin": projet.date_fin,
             }
-            avertissement = avertissement_cloture(session, project_id)
+            avertissements = avertissement_cloture(session, project_id)
 
         with st.form(f"edition_projet_{project_id}"):
             colonnes = st.columns(2)
@@ -182,7 +203,10 @@ def _projets(auteur_id: int) -> None:
             numero = colonnes[1].text_input("Numéro", value=valeurs["numero"])
             colonnes_b = st.columns(3)
             budget = colonnes_b[0].number_input(
-                "Budget (jours)", min_value=0.0, value=valeurs["budget"], step=1.0
+                "Volume contractuel initial (JH)", min_value=0.0,
+                value=valeurs["budget"], step=1.0,
+                help="Volume du contrat d'origine. Les extensions passent par "
+                     "« Accorder des JH supplémentaires », qui le laisse intact.",
             )
             debut = colonnes_b[1].date_input("Début", value=valeurs["debut"])
             fin = colonnes_b[2].date_input("Fin", value=valeurs["fin"])
@@ -191,8 +215,21 @@ def _projets(auteur_id: int) -> None:
                 index=list(StatutProjet).index(valeurs["statut"]),
                 format_func=str,
             )
-            if avertissement:
-                st.warning(avertissement)
+            motif = st.selectbox(
+                "Motif de clôture", [None] + list(MotifCloture),
+                format_func=lambda m: {
+                    None: "— (seulement si statut = clos)",
+                    MotifCloture.EPUISEMENT: "Épuisement du volume contractuel",
+                    MotifCloture.ACHEVEMENT: "Projet achevé",
+                }[m],
+                index=(
+                    0 if valeurs["motif"] is None
+                    else list(MotifCloture).index(valeurs["motif"]) + 1
+                ),
+                key=f"motif_{project_id}",
+            )
+            for message in avertissements:
+                st.warning(message)
             forcer = st.checkbox("Clôturer malgré tout", value=False)
             enregistrer = st.form_submit_button("Enregistrer")
 
@@ -201,10 +238,53 @@ def _projets(auteur_id: int) -> None:
                 _, erreurs = modifier_projet(
                     session, auteur_id, project_id, nom=nom, numero=numero,
                     budget_jours=Decimal(str(budget)), date_debut=debut, date_fin=fin,
-                    statut=statut, forcer_cloture=forcer,
+                    statut=statut, motif_cloture=motif, forcer_cloture=forcer,
                 )
             if not afficher_erreurs(erreurs):
                 st.success("Projet mis à jour.")
+                st.rerun()
+
+
+def _octroi_jh(auteur_id: int, choix: dict) -> None:
+    """Octroi effectif de JH supplémentaires (CF-02).
+
+    À distinguer de la demande d'extras du deputy manager, qui ne produit
+    qu'un brouillon : seul cet écran augmente le volume autorisé.
+    """
+    with st.expander("Accorder des JH supplémentaires"):
+        if not choix:
+            st.info("Aucun Task Order.")
+            return
+        libelle = st.selectbox("Task Order", list(choix), key="octroi_projet")
+        project_id = choix[libelle]
+        with get_session() as session:
+            conso = consommation_projet(session, project_id)
+        if conso:
+            c = conso[0]
+            colonnes = st.columns(4)
+            colonnes[0].metric("JH initiaux", nombre(c.jh_initiaux))
+            colonnes[1].metric("JH déjà accordés", nombre(c.jh_supplementaires))
+            colonnes[2].metric("Heures autorisées", nombre(c.heures_autorisees))
+            colonnes[3].metric("Heures restantes", nombre(c.heures_restantes))
+
+        with st.form(f"octroi_{project_id}"):
+            jours = st.number_input(
+                "JH à accorder", value=1.0, step=1.0,
+                help="Une valeur négative retire des JH précédemment accordés, "
+                     "sans jamais descendre sous les heures déjà imputées.",
+            )
+            justification = st.text_area("Justification (obligatoire)")
+            valider = st.form_submit_button("Accorder")
+        if valider:
+            with get_session() as session:
+                projet, erreurs = accorder_jh_supplementaires(
+                    session, auteur_id, project_id, Decimal(str(jours)), justification
+                )
+            if not afficher_erreurs(erreurs):
+                st.success(
+                    f"Volume porté à {nombre(projet.jh_autorises)} JH "
+                    f"({nombre(projet.heures_autorisees)} heures)."
+                )
                 st.rerun()
 
 

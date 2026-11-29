@@ -11,6 +11,7 @@ from core.auth import UtilisateurConnecte, require_action
 from core.db import get_session
 from core.enums import StatutFacture
 from core.invoice_export import generer_facture
+from core.config_service import projets_alloues
 from core.invoice_service import (
     ajouter_odc,
     annuler_brouillon,
@@ -23,6 +24,7 @@ from core.invoice_service import (
     lister_factures,
     marquer_payee,
     prochain_numero,
+    rapprochement_timesheet,
     supprimer_odc,
 )
 from core.models import Invoice
@@ -55,7 +57,23 @@ def _nouvelle(utilisateur: UtilisateurConnecte, user_id: int) -> None:
     fin = colonnes[1].date_input("Fin de période", value=aujourdhui, key="inv_fin")
 
     with get_session() as session:
-        candidates = entrees_facturables(session, user_id, debut, fin)
+        projets_dispo = {
+            p.nom: p.id
+            for p in projets_alloues(session, user_id, actifs_seulement=False)
+        }
+    # Le filtre existait déjà côté service : il est maintenant exposé (E03).
+    # Plusieurs Task Orders peuvent être retenus sur une même facture (G-11).
+    choix_to = st.multiselect(
+        "Task Orders à facturer",
+        list(projets_dispo),
+        default=list(projets_dispo),
+        key="inv_to",
+        help="Tout décocher revient à ne filtrer sur aucun Task Order.",
+    )
+    project_ids = [projets_dispo[n] for n in choix_to] or None
+
+    with get_session() as session:
+        candidates = entrees_facturables(session, user_id, debut, fin, project_ids)
         apercu = [
             {
                 "id": e.id,
@@ -64,7 +82,7 @@ def _nouvelle(utilisateur: UtilisateurConnecte, user_id: int) -> None:
                 "Livrable / note": (
                     e.deliverable.intitule if e.deliverable else (e.note_livrable or "")
                 ),
-                "Quantité": float(e.quantite),
+                "Heures": float(e.quantite),
                 "Unité": str(e.unite),
                 "Taux": usd(e.taux_applique),
                 "Montant": usd(e.montant),
@@ -315,6 +333,38 @@ def _emises(utilisateur: UtilisateurConnecte, user_id: int) -> None:
         if not afficher_erreurs(erreurs):
             st.success("Facture marquée payée.")
             st.rerun()
+
+    with get_session() as session:
+        rapprochement = rapprochement_timesheet(session, invoice_id)
+    if rapprochement:
+        st.subheader("Rapprochement avec les timesheets")
+        libelles = {
+            "concordant": "toutes les tâches facturées figurent au timesheet",
+            "ecart": "des tâches facturées sont absentes du timesheet",
+            "sans_selection": "aucun timesheet généré pour ce mois",
+        }
+        tableau(
+            [
+                {
+                    "Mois": r["periode"],
+                    "Tâches facturées": r["nb_facturees"],
+                    "Tâches au timesheet": (
+                        "—" if r["nb_selectionnees"] is None else r["nb_selectionnees"]
+                    ),
+                    "Situation": libelles[r["statut"]],
+                    "Absentes du timesheet": (
+                        ", ".join(f"#{i}" for i in r["entrees_absentes_du_timesheet"]) or "—"
+                    ),
+                }
+                for r in rapprochement
+            ]
+        )
+        if any(r["statut"] == "ecart" for r in rapprochement):
+            st.warning(
+                "Des tâches facturées ne figurent pas dans la dernière sélection "
+                "de timesheet du mois concerné. Régulariser en régénérant le "
+                "timesheet avec ces tâches cochées, si elles doivent y figurer."
+            )
 
     fichiers = st.session_state.get(f"inv_files_{invoice_id}")
     if fichiers:

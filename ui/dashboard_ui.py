@@ -110,8 +110,8 @@ def _kpis(taches: dict, factures: dict, projets: dict, avancement: list[dict]) -
     colonnes[0].metric("Entrées", taches["nb_entrees"])
     colonnes[1].metric("Heures", nombre(taches["heures"]))
     colonnes[2].metric("Jours (équiv.)", nombre(taches["jours"]))
-    total_alloue = sum((l["budget_jours"] for l in avancement), start=0)
-    total_consomme = sum((l["jours_consommes"] for l in avancement), start=0)
+    total_alloue = sum((l["heures_autorisees"] for l in avancement), start=0)
+    total_consomme = sum((l["heures_consommees"] for l in avancement), start=0)
     pct = (total_consomme / total_alloue * 100) if total_alloue else 0
     colonnes[3].metric("Avancement global", f"{float(pct):.1f} %")
 
@@ -142,7 +142,7 @@ def _couleur_pct(pct: float, seuil_alerte: int, seuil_critique: int) -> str:
 
 
 def _graphe_avancement(lignes: list[dict], seuil_alerte: int, seuil_critique: int) -> None:
-    st.subheader("Avancement par projet")
+    st.subheader("Avancement contractuel par Task Order")
     if not lignes:
         st.info("Aucun projet à afficher.")
         return
@@ -150,8 +150,8 @@ def _graphe_avancement(lignes: list[dict], seuil_alerte: int, seuil_critique: in
         [
             {
                 "Projet": l["projet"],
-                "Consommés": float(l["jours_consommes"]),
-                "Budget": float(l["budget_jours"]),
+                "Consommés": float(l["heures_consommees"]),
+                "Budget": float(l["heures_autorisees"]),
                 "pct": float(l["pct"]),
             }
             for l in lignes
@@ -159,23 +159,23 @@ def _graphe_avancement(lignes: list[dict], seuil_alerte: int, seuil_critique: in
     )
     figure = go.Figure()
     figure.add_bar(
-        x=donnees["Projet"], y=donnees["Budget"], name="Budget (jours)",
-        marker_color="#D8D8D8", hovertemplate="%{x}<br>Budget : %{y} j<extra></extra>",
+        x=donnees["Projet"], y=donnees["Budget"], name="Heures autorisées",
+        marker_color="#D8D8D8", hovertemplate="%{x}<br>Autorisé : %{y} h<extra></extra>",
     )
     figure.add_bar(
         x=donnees["Projet"],
         y=donnees["Consommés"],
-        name="Consommés (jours)",
+        name="Heures imputées",
         marker_color=[
             _couleur_pct(pct, seuil_alerte, seuil_critique) for pct in donnees["pct"]
         ],
         text=[f"{pct:.0f} %" for pct in donnees["pct"]],
         textposition="outside",
-        hovertemplate="%{x}<br>Consommés : %{y} j<extra></extra>",
+        hovertemplate="%{x}<br>Imputées : %{y} h<extra></extra>",
     )
     figure.update_layout(
         barmode="overlay", template=GABARIT, height=380,
-        yaxis_title="Jours", legend_title_text="",
+        yaxis_title="Heures", legend_title_text="",
         margin={"t": 30, "b": 10}, **TRANSITION,
     )
     st.plotly_chart(figure, use_container_width=True)

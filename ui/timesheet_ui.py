@@ -22,9 +22,10 @@ from core.entries_service import (
     supprimer_entree,
     valider_entree,
 )
-from core.enums import Role, TypeActivite, Unite
+from core.enums import HEURES_PAR_JOUR, Role, TypeActivite, Unite
 from core.models import Entry, Invoice, User
-from core.timesheet_export import generer_timesheet, total_heures_attendu
+from core.integrity import consommation_projet
+from core.timesheet_export import generer_timesheet, selection_memorisee
 from ui.common import afficher_erreurs, nombre, selecteur_mois, tableau, telechargements, usd
 
 LIBELLES_ACTIVITE = {
@@ -66,13 +67,13 @@ def afficher() -> None:
     if user_id is None:
         return
 
-    onglets = st.tabs(["Saisir une entrée", "Mes entrées", "Générer le timesheet"])
+    onglets = st.tabs(["Saisir une tâche", "Mes tâches", "Générer le timesheet"])
     with onglets[0]:
         _saisie(utilisateur, user_id)
     with onglets[1]:
         _liste(utilisateur, user_id)
     with onglets[2]:
-        _generation(user_id)
+        _generation(utilisateur, user_id)
 
 
 def _saisie(utilisateur: UtilisateurConnecte, user_id: int) -> None:
@@ -81,57 +82,75 @@ def _saisie(utilisateur: UtilisateurConnecte, user_id: int) -> None:
         choix_projets = {f"{p.nom} ({p.numero or 'sans numéro'})": p.id for p in projets}
     if not choix_projets:
         st.warning(
-            "Aucun projet alloué à cet expert : l'administrateur doit créer une "
-            "allocation (Configuration → Allocations)."
+            "Aucun Task Order actif alloué à cet expert : l'administrateur doit "
+            "créer une allocation (Configuration → Allocations)."
         )
         return
 
-    libelle_projet = st.selectbox("Projet", list(choix_projets), key="saisie_projet")
+    libelle_projet = st.selectbox("Task Order", list(choix_projets), key="saisie_projet")
     project_id = choix_projets[libelle_projet]
 
     with get_session() as session:
         livrables = livrables_projet(session, project_id)
         choix_livrables = {"— aucun —": None} | {d.intitule: d.id for d in livrables}
         avertissement = depassement_a_signaler(session, user_id, project_id)
+        conso = consommation_projet(session, project_id)
+
+    # Le solde contractuel est affiché avant la saisie : c'est lui qui
+    # décidera de l'acceptation d'une tâche imputable.
+    if conso:
+        c = conso[0]
+        colonnes_solde = st.columns(3)
+        colonnes_solde[0].metric("Heures autorisées", nombre(c.heures_autorisees))
+        colonnes_solde[1].metric("Heures imputées", nombre(c.heures_consommees))
+        colonnes_solde[2].metric(
+            "Heures restantes", nombre(c.heures_restantes),
+            delta=f"{nombre(c.jh_restants)} JH", delta_color="off",
+        )
     if avertissement:
         st.warning(avertissement)
 
     colonnes = st.columns(3)
     date_entry = colonnes[0].date_input("Date", value=date.today(), key="saisie_date")
-    unite = colonnes[1].selectbox("Unité", list(Unite), format_func=str, key="saisie_unite")
-    quantite = colonnes[2].number_input(
-        "Quantité", min_value=0.0, value=1.0, step=0.5, key="saisie_quantite"
+    # L'heure est l'unité unique : plus de choix d'unité (G-01).
+    quantite = colonnes[1].number_input(
+        "Durée (heures)", min_value=0.0, value=1.0, step=0.5, key="saisie_quantite",
+        help=f"Durée fractionnaire admise. 1 jour-homme = {HEURES_PAR_JOUR} heures.",
     )
-
-    colonnes_detail = st.columns(2)
-    libelle_livrable = colonnes_detail[0].selectbox(
-        "Livrable", list(choix_livrables), key="saisie_livrable"
-    )
-    type_activite = colonnes_detail[1].selectbox(
+    type_activite = colonnes[2].selectbox(
         "Type d'activité", list(TypeActivite),
         format_func=lambda t: LIBELLES_ACTIVITE[t], key="saisie_type",
     )
+
+    libelle_livrable = st.selectbox("Livrable", list(choix_livrables), key="saisie_livrable")
     note = st.text_area(
         "Notes / Activities / Deliverables", key="saisie_note",
         help="Reporté tel quel dans la colonne E du timesheet.",
     )
-    facturable = st.checkbox("Facturable", value=True, key="saisie_facturable")
+    colonnes_drapeaux = st.columns(2)
+    impute = colonnes_drapeaux[0].checkbox(
+        "Imputée au volume contractuel", value=True, key="saisie_impute",
+        help="Consomme les heures du Task Order. Indépendant du caractère facturable.",
+    )
+    facturable = colonnes_drapeaux[1].checkbox(
+        "Facturable", value=True, key="saisie_facturable",
+        help="Apparaîtra dans les factures. Indépendant de l'imputation contractuelle.",
+    )
 
-    # Aperçu en direct, avant toute écriture.
     with get_session() as session:
         erreurs, taux = valider_entree(
-            session, user_id, project_id, unite, quantite, choix_livrables[libelle_livrable]
+            session, user_id, project_id, Unite.HEURE, quantite,
+            choix_livrables[libelle_livrable], impute_contrat=impute,
         )
-        apercu = apercu_entree(session, unite, quantite, taux)
+        apercu = apercu_entree(session, Unite.HEURE, quantite, taux)
     colonnes_apercu = st.columns(3)
-    colonnes_apercu[0].metric("Taux appliqué", usd(taux) if taux else "—")
+    colonnes_apercu[0].metric("Tarif horaire", usd(taux) if taux else "—")
     colonnes_apercu[1].metric("Montant", usd(apercu["montant"]))
-    colonnes_apercu[2].metric("Heures timesheet", nombre(apercu["heures_timesheet"]))
-    if erreurs:
-        for erreur in erreurs:
-            st.caption(f"⚠️ {erreur}")
+    colonnes_apercu[2].metric("Heures imputées", nombre(quantite) if impute else "0")
+    for erreur in erreurs:
+        st.caption(f"⚠️ {erreur}")
 
-    if st.button("Enregistrer l'entrée", type="primary", key="saisie_submit"):
+    if st.button("Enregistrer la tâche", type="primary", key="saisie_submit"):
         with get_session() as session:
             _, erreurs = creer_entree(
                 session,
@@ -139,17 +158,17 @@ def _saisie(utilisateur: UtilisateurConnecte, user_id: int) -> None:
                 user_id=user_id,
                 project_id=project_id,
                 date_entry=date_entry,
-                unite=unite,
+                unite=Unite.HEURE,
                 quantite=Decimal(str(quantite)),
                 type_activite=type_activite,
                 deliverable_id=choix_livrables[libelle_livrable],
                 note_livrable=note,
                 facturable=facturable,
+                impute_contrat=impute,
             )
         if not afficher_erreurs(erreurs):
-            st.success("Entrée enregistrée.")
+            st.success("Tâche enregistrée.")
             st.rerun()
-
 
 def _liste(utilisateur: UtilisateurConnecte, user_id: int) -> None:
     colonnes = st.columns([1, 1, 2])
@@ -182,6 +201,7 @@ def _liste(utilisateur: UtilisateurConnecte, user_id: int) -> None:
                     "Montant": usd(entree.montant),
                     "Heures (équiv.)": float(entree.heures_timesheet),
                     "Type": str(entree.type_activite),
+                    "Imputée": "oui" if entree.impute_contrat else "non",
                     "Facturable": "oui" if entree.facturable else "non",
                     "Facture": (
                         (facture.numero or f"brouillon #{facture.id}") if facture else "—"
@@ -226,18 +246,27 @@ def _edition_entree(utilisateur: UtilisateurConnecte, entry_id: int) -> None:
             "note": entree.note_livrable or "",
             "type_activite": TypeActivite(entree.type_activite),
             "facturable": bool(entree.facturable),
+            "impute_contrat": bool(entree.impute_contrat),
             "taux": entree.taux_applique,
         }
 
     colonnes = st.columns(3)
     date_entry = colonnes[0].date_input("Date", value=valeurs["date_entry"], key=f"e_date_{entry_id}")
-    unite = colonnes[1].selectbox(
-        "Unité", list(Unite), index=list(Unite).index(valeurs["unite"]),
-        format_func=str, key=f"e_unite_{entry_id}",
+    quantite = colonnes[1].number_input(
+        "Durée (heures)", min_value=0.0, value=valeurs["quantite"], step=0.5,
+        key=f"e_qte_{entry_id}",
     )
-    quantite = colonnes[2].number_input(
-        "Quantité", min_value=0.0, value=valeurs["quantite"], step=0.5, key=f"e_qte_{entry_id}"
+    impute = colonnes[2].checkbox(
+        "Imputée au contrat", value=valeurs["impute_contrat"], key=f"e_imp_{entry_id}",
+        help="Bascule immédiatement reflétée dans le solde du Task Order.",
     )
+    unite = valeurs["unite"]
+    if unite is not Unite.HEURE:
+        st.info(
+            "Tâche historique exprimée en jours. Elle reste lisible et "
+            "facturable, mais sa durée ne peut plus être modifiée en jours : "
+            "la saisie est désormais exclusivement horaire."
+        )
     note = st.text_area("Notes / Activities / Deliverables", value=valeurs["note"], key=f"e_note_{entry_id}")
     colonnes_detail = st.columns(3)
     type_activite = colonnes_detail[0].selectbox(
@@ -261,6 +290,7 @@ def _edition_entree(utilisateur: UtilisateurConnecte, entry_id: int) -> None:
                 session, utilisateur.id, entry_id, reappliquer_tjm=reappliquer,
                 date_entry=date_entry, unite=unite, quantite=Decimal(str(quantite)),
                 note_livrable=note, type_activite=type_activite, facturable=facturable,
+                impute_contrat=impute,
             )
         if not afficher_erreurs(erreurs):
             st.success("Entrée modifiée.")
@@ -279,28 +309,85 @@ def _edition_entree(utilisateur: UtilisateurConnecte, entry_id: int) -> None:
             st.rerun()
 
 
-def _generation(user_id: int) -> None:
+def _generation(utilisateur: UtilisateurConnecte, user_id: int) -> None:
     st.caption(
-        "Le timesheet reporte **toute** l'activité du mois — federal, non-federal, "
-        "administratif et business development, facturable ou non : c'est un "
-        "*effort record*."
+        "Le timesheet est un *effort record* : toutes les tâches du mois sont "
+        "présélectionnées, imputables ou non, facturables ou non. Décocher une "
+        "tâche l'exclut du document, **sans** toucher à la consommation "
+        "contractuelle."
     )
     annee, mois = selecteur_mois("gen")
-    with get_session() as session:
-        attendu = total_heures_attendu(session, user_id, annee, mois)
-        nb = len(lister_entrees(session, user_id=user_id, annee=annee, mois=mois))
-    colonnes = st.columns(2)
-    colonnes[0].metric("Entrées du mois", nb)
-    colonnes[1].metric("Total heures attendu", nombre(attendu))
 
-    if nb == 0:
-        st.info("Aucune entrée pour ce mois : rien à générer.")
+    with get_session() as session:
+        taches = lister_entrees(session, user_id=user_id, annee=annee, mois=mois)
+        memorisee = selection_memorisee(session, user_id, annee, mois)
+        details = [
+            {
+                "id": t.id,
+                "libelle": (
+                    f"#{t.id} — {t.date_entry} · {t.project.nom} · "
+                    f"{nombre(t.heures_timesheet)} h · {t.note_livrable or ''}"[:110]
+                ),
+                "heures": t.heures_timesheet,
+            }
+            for t in taches
+        ]
+
+    if not details:
+        st.info("Aucune tâche pour ce mois : rien à générer.")
         return
+
+    par_libelle = {d["libelle"]: d["id"] for d in details}
+    heures_par_id = {d["id"]: d["heures"] for d in details}
+
+    if memorisee is None:
+        defaut = list(par_libelle)
+        st.caption("Aucun timesheet encore généré pour ce mois.")
+    else:
+        retenus = set(memorisee)
+        defaut = [lib for lib, i in par_libelle.items() if i in retenus]
+        st.caption(
+            f"Dernière sélection enregistrée : {len(memorisee)} tâche(s) "
+            f"sur {len(details)}."
+        )
+
+    retenus_libelles = st.multiselect(
+        "Tâches à porter sur le timesheet",
+        list(par_libelle),
+        default=defaut,
+        key=f"gen_select_{annee}_{mois}",
+    )
+    entry_ids = [par_libelle[lib] for lib in retenus_libelles]
+    heures_retenues = sum((heures_par_id[i] for i in entry_ids), Decimal("0"))
+
+    colonnes = st.columns(3)
+    colonnes[0].metric("Tâches sélectionnées", f"{len(entry_ids)} / {len(details)}")
+    colonnes[1].metric("Heures sélectionnées", nombre(heures_retenues))
+    colonnes[2].metric("Heures du mois", nombre(sum((d["heures"] for d in details), Decimal("0"))))
+
+    if not entry_ids:
+        st.warning(
+            "Aucune tâche sélectionnée : le timesheet serait vide. "
+            "En sélectionner au moins une."
+        )
+        return
+
     if st.button("Générer le timesheet", type="primary", key="gen_submit"):
         with get_session() as session:
-            flux, nom = generer_timesheet(session, user_id, annee, mois)
+            try:
+                flux, nom = generer_timesheet(
+                    session, user_id, annee, mois,
+                    entry_ids=entry_ids, auteur_id=utilisateur.id, memoriser=True,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+                return
         st.session_state["timesheet_flux"] = flux.getvalue()
         st.session_state["timesheet_nom"] = nom
+        st.success(
+            f"Timesheet généré : {len(entry_ids)} tâche(s), "
+            f"{nombre(heures_retenues)} h. Sélection mémorisée."
+        )
 
     if st.session_state.get("timesheet_flux"):
         from io import BytesIO
