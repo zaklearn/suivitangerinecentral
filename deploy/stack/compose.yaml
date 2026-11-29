@@ -41,11 +41,34 @@ services:
       - TZ=${TZ:-Africa/Casablanca}
 
     volumes:
-      - ./secrets/db_root_password:/run/secrets/db_root_password:ro
-      - ./secrets/db_app_password:/run/secrets/db_app_password:ro
-      - ./app/deploy/stack/mysql/my.cnf:/etc/mysql/conf.d/zz-tcpayment.cnf:ro
+      # create_host_path: false sur chaque FICHIER monté. Sans cela, Docker
+      # crée un RÉPERTOIRE à la place d'une source absente, au lieu
+      # d'échouer : le conteneur démarre alors et plante en lisant un
+      # répertoire là où il attend un fichier. Erreur constatée au premier
+      # déploiement, sur secrets.toml.
+      - type: bind
+        source: ./secrets/db_root_password
+        target: /run/secrets/db_root_password
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./secrets/db_app_password
+        target: /run/secrets/db_app_password
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./app/deploy/stack/mysql/my.cnf
+        target: /etc/mysql/conf.d/zz-tcpayment.cnf
+        read_only: true
+        bind: { create_host_path: false }
       # Exécuté une seule fois, sur un répertoire de données vide.
-      - ./app/deploy/stack/mysql/init:/docker-entrypoint-initdb.d:ro
+      - type: bind
+        source: ./app/deploy/stack/mysql/init
+        target: /docker-entrypoint-initdb.d
+        read_only: true
+        bind: { create_host_path: false }
+      # Celui-ci est un répertoire de données : le créer s'il manque est le
+      # comportement voulu.
       - ./data/mysql:/var/lib/mysql
 
     networks:
@@ -87,8 +110,12 @@ services:
 
     volumes:
       # Secrets montés au démarrage, en lecture seule : ni dans l'image, ni
-      # dans le dépôt.
-      - ./secrets/secrets.toml:/app/.streamlit/secrets.toml:ro
+      # dans le dépôt. create_host_path: false — voir le commentaire côté base.
+      - type: bind
+        source: ./secrets/secrets.toml
+        target: /app/.streamlit/secrets.toml
+        read_only: true
+        bind: { create_host_path: false }
 
     environment:
       - TZ=${TZ:-Africa/Casablanca}

@@ -76,28 +76,11 @@ fi
 
 # --- Contrôles préalables ------------------------------------------------ #
 echo
-echo "=== Contrôles avant démarrage ==="
-# shellcheck disable=SC1091
-set -a; . "${PLATEFORME}/.env"; set +a
-
-if docker network inspect "${TRAEFIK_NETWORK}" >/dev/null 2>&1; then
-  echo "  réseau Traefik ${TRAEFIK_NETWORK} : présent"
-else
-  echo "  réseau Traefik ${TRAEFIK_NETWORK} : ABSENT — corriger .env" >&2
+if ! PLATEFORME="${PLATEFORME}" bash "${SOURCE}/preflight.sh"; then
+  echo
+  echo "Contrôles en échec : corriger ce qui précède avant de démarrer la pile." >&2
+  exit 1
 fi
-
-ADRESSE="$(getent hosts "${APP_HOST}" | awk '{print $1}' | head -1 || true)"
-if [ -n "${ADRESSE}" ]; then
-  echo "  DNS ${APP_HOST} -> ${ADRESSE}"
-  echo "    (doit être l'IP publique de ce VPS, sinon Traefik n'obtiendra pas"
-  echo "     de certificat : le résolveur « le » passe par un défi HTTP)"
-else
-  echo "  DNS ${APP_HOST} : NE RÉSOUT PAS — créer l'enregistrement A avant de démarrer" >&2
-fi
-
-LIBRE="$(free -m | awk '/^Mem:/ {print $7}')"
-echo "  mémoire disponible : ${LIBRE} Mo (la pile en réclame au plus 960)"
-[ "${LIBRE}" -lt 1000 ] && echo "    marge serrée : surveiller après démarrage" >&2
 
 echo
 echo "=== Suite ==="
@@ -117,4 +100,7 @@ cat <<SUITE
 
   Les mises à jour ultérieures passent par :
        bash ${PLATEFORME}/app/deploy/stack/deploy.sh
+
+  En cas de souci, le diagnostic complet :
+       bash ${PLATEFORME}/app/deploy/stack/preflight.sh
 SUITE

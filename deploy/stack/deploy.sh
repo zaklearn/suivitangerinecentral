@@ -17,9 +17,13 @@ COMPOSE="${PLATEFORME}/app/deploy/stack/compose.yaml"
 
 compose() { docker compose --project-directory "${PLATEFORME}" -f "${COMPOSE}" "$@"; }
 
-[ -f "${PLATEFORME}/.env" ] || { echo "${PLATEFORME}/.env manquant — lancer install.sh." >&2; exit 1; }
-[ -r "${PLATEFORME}/secrets/secrets.toml" ] \
-  || { echo "${PLATEFORME}/secrets/secrets.toml manquant — lancer install.sh." >&2; exit 1; }
+# Contrôles avant de reconstruire : un montage absent ou du mauvais type ferait
+# démarrer un conteneur qui plante ensuite, pour une raison peu lisible.
+if ! PLATEFORME="${PLATEFORME}" bash "${SOURCE}/preflight.sh"; then
+  echo
+  echo "Contrôles en échec : rien n'a été reconstruit." >&2
+  exit 1
+fi
 
 echo "=== Récupération de ${BRANCHE} ==="
 git -C "${PLATEFORME}/app" fetch origin "${BRANCHE}"

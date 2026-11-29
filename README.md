@@ -265,6 +265,14 @@ Tout en root sur le VPS.
 
 **1. Préparer la plateforme** — clone, `.env`, secrets, contrôles préalables.
 
+`install.sh` se termine par `preflight.sh`, qui refuse de laisser démarrer une
+pile dont un montage manque. C'est nécessaire parce que Docker, faute de
+source, crée un **répertoire** à la place d'un fichier monté au lieu
+d'échouer : le conteneur démarre alors et plante en lisant un répertoire là où
+il attend un fichier. `compose.yaml` pose `create_host_path: false` sur les
+cinq fichiers montés, et `preflight.sh` détecte les répertoires déjà créés par
+erreur.
+
 ```bash
 git clone -b claude/prompt-detail-74bqi9 \
   https://github.com/zaklearn/suivitangerinecentral.git /tmp/tcpayment-src
@@ -378,6 +386,20 @@ bash /opt/hbnfactory/platforms/tcpayment/app/deploy/mysql/restore.sh \
 ```bash
 bash /opt/hbnfactory/platforms/tcpayment/app/deploy/stack/deploy.sh
 ```
+
+`deploy.sh` commence par `preflight.sh` : rien n'est reconstruit si un montage
+est absent ou du mauvais type.
+
+**Diagnostic**, à tout moment, sans rien modifier :
+
+```bash
+bash /opt/hbnfactory/platforms/tcpayment/app/deploy/stack/preflight.sh
+```
+
+Il vérifie l'existence et le type des cinq fichiers montés, la présence du
+réseau Traefik, la résolution DNS, la mémoire disponible, et que le mot de
+passe de `secrets.toml` est bien celui que lit MySQL — une divergence
+empêcherait l'app de se connecter sans message explicite.
 
 ### Points de vigilance propres à ce VPS
 
