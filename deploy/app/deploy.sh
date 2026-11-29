@@ -37,7 +37,7 @@ for tentative in $(seq 1 30); do
   if [ "${ETAT}" = "healthy" ]; then
     echo "Conteneur sain après ${tentative} tentative(s)."
     echo
-    echo "App : https://${APP_HOST:-suivi.hbnfactory.cloud}"
+    echo "App : https://${APP_HOST:-tcpayment.hbnfactory.cloud}"
     exit 0
   fi
   if [ "${ETAT}" = "unhealthy" ]; then

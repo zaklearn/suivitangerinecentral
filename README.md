@@ -201,9 +201,14 @@ crée les 11 tables et l'administrateur initial au premier lancement.
 Tout est dans `deploy/`. Aucun script ne suppose quoi que ce soit du VPS :
 `deploy/mysql/00_inspect.sh` relève les valeurs, les autres les reçoivent.
 
-### Option retenue : B — l'app sur le VPS
+### Décision : B — l'app sur le VPS, MySQL du VPS, `tcpayment.hbnfactory.cloud`
 
-| | A — app sur Streamlit Cloud | **B — app sur le VPS** |
+Arrêté le 29/11/2026. L'app quitte Streamlit Community Cloud ; MySQL reste
+celui déjà installé sur le VPS et n'est exposé sur aucun port public. L'option
+A n'est pas retenue : sa documentation reste pour mémoire dans
+`deploy/mysql/optionA-exposition-publique.md`.
+
+| | A — app sur Streamlit Cloud (écartée) | **B — app sur le VPS (retenue)** |
 |---|---|---|
 | Exposition de MySQL | port ouvert à tout Internet | aucune : réseau Docker privé |
 | TLS du lien base | à la charge de MySQL, certificat à gérer | sans objet |
@@ -234,8 +239,9 @@ en clair puis bascule en TLS, à la manière d'un STARTTLS : Traefik ne peut pas
 terminer ce TLS. Un routeur TCP en `tls.passthrough` ne relaierait que des
 octets, le chiffrement restant entièrement à la charge de MySQL.
 
-L'option A reste documentée dans `deploy/mysql/optionA-exposition-publique.md`,
-avec le choix du certificat, le contenu de `ca_cert` et les règles `ufw`.
+Ces trois raisons ont décidé de l'option B. `deploy/mysql/optionA-exposition-publique.md`
+conserve le détail de l'option A — choix du certificat, contenu de `ca_cert`,
+règles `ufw` — au cas où elle reviendrait sur la table.
 
 ### Marche à suivre
 
@@ -310,7 +316,7 @@ docker compose logs -f suivi-app     # Ctrl-C pour quitter
 
 Le premier build télécharge LibreOffice : compter quelques minutes.
 
-Un enregistrement DNS `suivi.hbnfactory.cloud` doit pointer vers le VPS avant
+Un enregistrement DNS `tcpayment.hbnfactory.cloud` doit pointer vers le VPS avant
 que Traefik puisse obtenir le certificat.
 
 **5. Test de bout en bout.**
@@ -339,7 +345,7 @@ docker exec -i "$MYSQL_CONTAINER" mysql -uroot -p -e \
     ORDER BY id DESC LIMIT 5;"
 ```
 
-Puis dans le navigateur, sur `https://suivi.hbnfactory.cloud` :
+Puis dans le navigateur, sur `https://tcpayment.hbnfactory.cloud` :
 
 1. se connecter avec l'email et le mot de passe de `[bootstrap_admin]` ;
 2. l'app ne propose **que** le changement de mot de passe — aucun autre écran
