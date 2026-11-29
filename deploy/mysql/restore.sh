@@ -9,9 +9,10 @@
 set -euo pipefail
 
 ARCHIVE="${1:-}"
-MYSQL_CONTAINER="${MYSQL_CONTAINER:-}"
+MYSQL_CONTAINER="${MYSQL_CONTAINER:-tcpayment-db}"
 BASE="${BASE:-suivi_tangerine}"
 CRED_FILE="${CRED_FILE:-/root/.suivi-backup.env}"
+SECRET_ROOT="${SECRET_ROOT:-/run/secrets/db_root_password}"
 
 [ -n "${ARCHIVE}" ] || { echo "Usage : MYSQL_CONTAINER=<nom> bash $0 <archive.sql.gz>" >&2; exit 1; }
 [ -n "${MYSQL_CONTAINER}" ] || { echo "MYSQL_CONTAINER non défini." >&2; exit 1; }
@@ -40,8 +41,13 @@ if [ -r "${CRED_FILE}" ]; then
 fi
 
 mysql_root() {
-  # Le secret reste dans le conteneur quand l'image le fournit déjà.
-  if docker exec "${MYSQL_CONTAINER}" sh -c '[ -n "${MYSQL_ROOT_PASSWORD:-}" ]' 2>/dev/null; then
+  # Le secret reste dans le conteneur quand celui-ci le détient déjà, sous
+  # forme de fichier monté (pile tcpayment) ou de variable (image officielle).
+  if docker exec "${MYSQL_CONTAINER}" sh -c "[ -r '${SECRET_ROOT}' ]" 2>/dev/null; then
+    docker exec -i "${MYSQL_CONTAINER}" sh -c \
+      "MYSQL_PWD=\"\$(cat '${SECRET_ROOT}')\" exec mysql -uroot --default-character-set=utf8mb4 \"\$@\"" \
+      _ "$@"
+  elif docker exec "${MYSQL_CONTAINER}" sh -c '[ -n "${MYSQL_ROOT_PASSWORD:-}" ]' 2>/dev/null; then
     docker exec -i "${MYSQL_CONTAINER}" sh -c \
       'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot --default-character-set=utf8mb4 "$@"' \
       _ "$@"

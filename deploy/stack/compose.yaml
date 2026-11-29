@@ -1,0 +1,135 @@
+# Pile tcpayment — app Timesheet & Facturation + sa base MySQL dédiée.
+#
+# Lancée depuis la racine de la plateforme, pas depuis ce répertoire :
+#
+#   PLATEFORME=/opt/hbnfactory/platforms/tcpayment
+#   docker compose --project-directory "$PLATEFORME" \
+#                  -f "$PLATEFORME/app/deploy/stack/compose.yaml" up -d --build
+#
+# Les chemins relatifs ci-dessous se résolvent donc depuis la racine de la
+# plateforme : le code reste dans app/ (clone git, remplaçable par git pull),
+# tandis que secrets/ et data/ vivent à côté, hors du clone — un git checkout
+# ne peut pas les toucher.
+#
+# deploy/stack/install.sh met en place cette arborescence, deploy.sh la met à
+# jour.
+
+name: hbn-tcpayment
+
+services:
+  # ───────────────────────────────────────────────────────────────────────── #
+  #  Base — MySQL 8.4, jamais exposée hors du réseau interne
+  # ───────────────────────────────────────────────────────────────────────── #
+  tcpayment-db:
+    image: mysql:8.4.13
+    container_name: tcpayment-db
+    restart: unless-stopped
+
+    # Aucun `ports:` : la base n'est joignable que depuis tcpayment-internal.
+    # C'est ce qui rend ssl_mode = "disabled" acceptable côté app.
+
+    command:
+      # mysql_native_password est désactivé par défaut depuis MySQL 8.4 ;
+      # l'utilisateur est donc créé en caching_sha2_password. PyMySQL le gère
+      # hors TLS par échange de clé RSA — vérifié dans son code.
+      - --mysql-native-password=OFF
+
+    environment:
+      - MYSQL_ROOT_PASSWORD_FILE=/run/secrets/db_root_password
+      # Le fuseau du conteneur devient celui du serveur : les created_at et
+      # l'audit portent l'heure locale, changements d'heure compris.
+      - TZ=${TZ:-Africa/Casablanca}
+
+    volumes:
+      - ./secrets/db_root_password:/run/secrets/db_root_password:ro
+      - ./secrets/db_app_password:/run/secrets/db_app_password:ro
+      - ./app/deploy/stack/mysql/my.cnf:/etc/mysql/conf.d/zz-tcpayment.cnf:ro
+      # Exécuté une seule fois, sur un répertoire de données vide.
+      - ./app/deploy/stack/mysql/init:/docker-entrypoint-initdb.d:ro
+      - ./data/mysql:/var/lib/mysql
+
+    networks:
+      - internal
+
+    # ~200 Mo mesurés avec ce réglage (performance_schema OFF, buffer pool
+    # 64 Mo). 320m laisse la marge sans empiéter sur Tangerine.
+    mem_limit: 320m
+    memswap_limit: 512m
+
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 20s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # ───────────────────────────────────────────────────────────────────────── #
+  #  App — Streamlit derrière Traefik
+  # ───────────────────────────────────────────────────────────────────────── #
+  tcpayment-app:
+    build:
+      context: ./app
+      dockerfile: deploy/stack/Dockerfile
+    image: tcpayment-app:latest
+    container_name: tcpayment-app
+    restart: unless-stopped
+
+    depends_on:
+      tcpayment-db:
+        condition: service_healthy
+
+    # Aucun `ports:` — Traefik joint le conteneur par hbn-proxy. Publier 8501
+    # contournerait Traefik et exposerait l'app sans TLS.
+
+    volumes:
+      # Secrets montés au démarrage, en lecture seule : ni dans l'image, ni
+      # dans le dépôt.
+      - ./secrets/secrets.toml:/app/.streamlit/secrets.toml:ro
+
+    environment:
+      - TZ=${TZ:-Africa/Casablanca}
+
+    networks:
+      - internal
+      - proxy
+
+    # 173 Mo pour la pile Python, plus un pic de 149 Mo pendant une conversion
+    # LibreOffice (mesuré) : ~380 Mo au plus fort. 640m couvre plusieurs
+    # sessions simultanées.
+    mem_limit: 640m
+    memswap_limit: 1g
+
+    labels:
+      - "traefik.enable=true"
+      # Le conteneur étant sur deux réseaux, Traefik doit savoir lequel utiliser.
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-hbn-proxy}"
+      - "traefik.http.routers.tcpayment.rule=Host(`${APP_HOST}`)"
+      - "traefik.http.routers.tcpayment.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.tcpayment.tls=true"
+      - "traefik.http.routers.tcpayment.tls.certresolver=${TRAEFIK_CERTRESOLVER:-le}"
+      - "traefik.http.routers.tcpayment.middlewares=${TRAEFIK_MIDDLEWARES:-hbn-secure-headers@file}"
+      - "traefik.http.services.tcpayment.loadbalancer.server.port=8501"
+      # Streamlit tient une connexion WebSocket ouverte toute la session :
+      # sans ces délais, Traefik la coupe en cours d'utilisation.
+      - "traefik.http.services.tcpayment.loadbalancer.serverstransport=tcpayment-transport@docker"
+      - "traefik.http.serverstransports.tcpayment-transport.forwardingTimeouts.readIdleTimeout=600s"
+      - "traefik.http.serverstransports.tcpayment-transport.forwardingTimeouts.idleConnTimeout=600s"
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  # Réseau propre à la pile. `internal: true` lui retire tout accès sortant :
+  # la base ne peut ni joindre Internet ni en être jointe.
+  internal:
+    name: tcpayment-internal
+    internal: true
+  # Réseau public de Traefik, déjà existant.
+  proxy:
+    name: ${TRAEFIK_NETWORK:-hbn-proxy}
+    external: true

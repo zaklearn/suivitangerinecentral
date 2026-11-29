@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Crée la base suivi_tangerine et l'utilisateur suivi_app.
+# Crée la base suivi_tangerine et l'utilisateur suivi_app dans un conteneur
+# MySQL PARTAGÉ, déjà en service.
+#
+# VARIANTE : l'architecture retenue utilise une base dédiée, que
+# deploy/stack/ crée toute seule. Ce script ne sert que si l'on choisit de
+# loger la base dans un conteneur existant.
 #
 #   MYSQL_CONTAINER=mysql bash deploy/mysql/01_create_db.sh
 #   MYSQL_CONTAINER=mysql EXPOSE_PUBLIC=1 bash deploy/mysql/01_create_db.sh
@@ -37,6 +42,31 @@ substituer() {
       }
       print sortie $0
     }'
+}
+
+# Génération d'un secret alphanumérique.
+#
+# Surtout pas `tr -dc … < /dev/urandom | head -c N` : `head` se termine dès
+# qu'il a ses N octets, `tr` reçoit alors un SIGPIPE, et `set -o pipefail`
+# transforme ce 141 en échec du script. L'échec dépend du tampon, donc survient
+# par intermittence — constaté sur ce script même.
+#
+# Ici : openssl en premier, /dev/urandom en secours par substitution de
+# processus (aucun lecteur ne se termine avant l'écrivain, donc aucun SIGPIPE),
+# et le filtrage se fait en bash, sans tuyau.
+#
+# Alphabet borné à [A-Za-z0-9] : 32 caractères valent déjà ~190 bits, et aucun
+# caractère ne demande d'échappement — ni en SQL, ni en TOML, ni dans l'URL.
+generer() {
+  local n="${1:-32}" accumule="" bloc
+  while [ "${#accumule}" -lt "${n}" ]; do
+    bloc="$(openssl rand -base64 48 2>/dev/null || true)"
+    if [ -z "${bloc}" ]; then
+      bloc="$(LC_ALL=C tr -dc 'A-Za-z0-9' < <(head -c 512 /dev/urandom))"
+    fi
+    accumule="${accumule}${bloc//[^A-Za-z0-9]/}"
+  done
+  printf '%s' "${accumule:0:n}"
 }
 GABARIT="01_create_db.sql"
 DRY_RUN=0
@@ -79,7 +109,7 @@ echo "Mot de passe de suivi_app."
 echo "Laisser vide pour en générer un de 32 caractères (lettres et chiffres)."
 read -rs -p "  mot de passe : " MOTDEPASSE; echo
 if [ -z "${MOTDEPASSE}" ]; then
-  MOTDEPASSE="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)"
+  MOTDEPASSE="$(generer 32)"
   echo
   echo "  Mot de passe généré — à copier maintenant dans le gestionnaire de"
   echo "  mots de passe et dans secrets.toml, il ne sera plus affiché :"

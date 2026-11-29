@@ -1,3 +1,12 @@
+-- ─────────────────────────────────────────────────────────────────────────
+--  VARIANTE : base créée dans un conteneur MySQL PARTAGÉ, déjà en service.
+--
+--  L'architecture retenue le 29/11/2026 utilise une base DÉDIÉE, créée
+--  automatiquement par deploy/stack/ (voir mysql/init/10-suivi-tangerine.sh).
+--  Ce fichier ne sert donc que si l'on choisit un jour de loger la base dans
+--  un conteneur existant — paie-db ou hbn-portfolio-db-1, par exemple.
+-- ─────────────────────────────────────────────────────────────────────────
+
 -- Création de la base et de l'utilisateur applicatif.
 --
 -- NE PAS exécuter ce fichier directement : il contient des marqueurs à

@@ -1,7 +1,8 @@
 # Sauvegarde quotidienne de suivi_tangerine.
 #
 # Installation :
-#   sudo install -m 700 deploy/mysql/backup.sh /usr/local/bin/suivi-backup.sh
+#   sudo install -m 700 /opt/hbnfactory/platforms/tcpayment/app/deploy/mysql/backup.sh \
+#        /usr/local/bin/tcpayment-backup.sh
 #   sudo crontab -e        # puis coller les lignes ci-dessous, adaptées
 #   sudo crontab -l        # contrôler que la tâche est enregistrée
 #
@@ -16,14 +17,14 @@ MAILTO=CHANGEME@exemple.org
 
 # 03h17 plutôt que 03h00 : la plupart des tâches planifiées tombent sur
 # l'heure pile, et le VPS est alors plus chargé.
-17 3 * * *  MYSQL_CONTAINER=CHANGEME-nom-du-conteneur-mysql \
-            DEST=/srv/suivi-tangerine/backups \
+17 3 * * *  MYSQL_CONTAINER=tcpayment-db \
+            DEST=/opt/hbnfactory/platforms/tcpayment/backups \
             RETENTION_JOURS=14 \
             RCLONE_REMOTE=CHANGEME-remote:suivi-tangerine/backups \
-            /usr/local/bin/suivi-backup.sh
+            /usr/local/bin/tcpayment-backup.sh
 
 # Variante par scp au lieu de rclone — ne garder qu'une seule des deux lignes :
-# 17 3 * * *  MYSQL_CONTAINER=CHANGEME-nom-du-conteneur-mysql \
-#             DEST=/srv/suivi-tangerine/backups \
-#             SCP_TARGET=sauvegardes@autre-hote:/srv/suivi-tangerine \
-#             /usr/local/bin/suivi-backup.sh
+# 17 3 * * *  MYSQL_CONTAINER=tcpayment-db \
+#             DEST=/opt/hbnfactory/platforms/tcpayment/backups \
+#             SCP_TARGET=sauvegardes@autre-hote:/srv/tcpayment \
+#             /usr/local/bin/tcpayment-backup.sh

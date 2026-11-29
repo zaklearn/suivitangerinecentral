@@ -7,11 +7,13 @@
 # Conçu pour cron : aucune saisie, un code de sortie non nul en cas d'échec,
 # et tout est journalisé.
 #
-# Le mot de passe root est lu, dans cet ordre :
-#   1. $MYSQL_ROOT_PASSWORD de l'environnement DU CONTENEUR (image mysql
-#      officielle) — rien de nouveau n'est stocké, le secret ne sort pas du
-#      conteneur ;
-#   2. le fichier $CRED_FILE (défaut /root/.suivi-backup.env, chmod 600), qui
+# Le mot de passe root est lu, dans cet ordre — les deux premiers cas gardent
+# le secret À L'INTÉRIEUR du conteneur, sans rien stocker de nouveau :
+#   1. le fichier /run/secrets/db_root_password du conteneur, tel que le monte
+#      la pile tcpayment (MYSQL_ROOT_PASSWORD_FILE) ;
+#   2. $MYSQL_ROOT_PASSWORD de l'environnement du conteneur, quand l'image
+#      officielle reçoit le mot de passe en clair dans une variable ;
+#   3. le fichier $CRED_FILE (défaut /root/.suivi-backup.env, chmod 600), qui
 #      doit définir MYSQL_ROOT_PASSWORD.
 #
 # Copie hors du VPS, selon ce qui est configuré :
@@ -21,9 +23,10 @@
 # qu'une sauvegarde restée sur la seule machine ne passe pas inaperçue.
 set -euo pipefail
 
-MYSQL_CONTAINER="${MYSQL_CONTAINER:-}"
+MYSQL_CONTAINER="${MYSQL_CONTAINER:-tcpayment-db}"
 BASE="${BASE:-suivi_tangerine}"
-DEST="${DEST:-/srv/suivi-tangerine/backups}"
+DEST="${DEST:-/opt/hbnfactory/platforms/tcpayment/backups}"
+SECRET_ROOT="${SECRET_ROOT:-/run/secrets/db_root_password}"
 RETENTION_JOURS="${RETENTION_JOURS:-14}"
 CRED_FILE="${CRED_FILE:-/root/.suivi-backup.env}"
 JOURNAL="${JOURNAL:-${DEST}/backup.log}"
@@ -53,14 +56,20 @@ docker inspect "${MYSQL_CONTAINER}" >/dev/null 2>&1 \
   || echouer "conteneur introuvable : ${MYSQL_CONTAINER}"
 
 # --- Mot de passe root ---------------------------------------------------- #
-MDP_DANS_CONTENEUR=0
-if docker exec "${MYSQL_CONTAINER}" sh -c '[ -n "${MYSQL_ROOT_PASSWORD:-}" ]' 2>/dev/null; then
-  MDP_DANS_CONTENEUR=1
+# SOURCE_MDP : "fichier" et "variable" désignent un secret interne au
+# conteneur ; "hote" un secret lu sur la machine.
+SOURCE_MDP=""
+if docker exec "${MYSQL_CONTAINER}" sh -c "[ -r '${SECRET_ROOT}' ]" 2>/dev/null; then
+  SOURCE_MDP="fichier"
+  journaliser "Mot de passe root : ${SECRET_ROOT} dans le conteneur."
+elif docker exec "${MYSQL_CONTAINER}" sh -c '[ -n "${MYSQL_ROOT_PASSWORD:-}" ]' 2>/dev/null; then
+  SOURCE_MDP="variable"
   journaliser "Mot de passe root : variable du conteneur."
 elif [ -r "${CRED_FILE}" ]; then
   # shellcheck disable=SC1090
   . "${CRED_FILE}"
   [ -n "${MYSQL_ROOT_PASSWORD:-}" ] || echouer "${CRED_FILE} ne définit pas MYSQL_ROOT_PASSWORD"
+  SOURCE_MDP="hote"
   journaliser "Mot de passe root : ${CRED_FILE}."
 else
   echouer "aucun mot de passe root disponible (ni dans le conteneur, ni dans ${CRED_FILE})"
@@ -81,16 +90,24 @@ OPTIONS_DUMP="--single-transaction --quick --no-tablespaces \
   --add-drop-table --databases ${BASE}"
 
 journaliser "Dump vers ${ARCHIVE}…"
-if [ "${MDP_DANS_CONTENEUR}" -eq 1 ]; then
-  # Le secret reste dans le conteneur : il ne passe pas par argv côté hôte.
-  docker exec "${MYSQL_CONTAINER}" sh -c \
-    "MYSQL_PWD=\"\$MYSQL_ROOT_PASSWORD\" exec mysqldump -uroot ${OPTIONS_DUMP}" \
-    | gzip -9 > "${TEMPORAIRE}" || echouer "mysqldump a échoué"
-else
-  docker exec -i -e MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" "${MYSQL_CONTAINER}" sh -c \
-    "exec mysqldump -uroot ${OPTIONS_DUMP}" \
-    | gzip -9 > "${TEMPORAIRE}" || echouer "mysqldump a échoué"
-fi
+case "${SOURCE_MDP}" in
+  fichier)
+    # Le secret est lu dans le conteneur et ne passe pas par argv côté hôte.
+    docker exec "${MYSQL_CONTAINER}" sh -c \
+      "MYSQL_PWD=\"\$(cat '${SECRET_ROOT}')\" exec mysqldump -uroot ${OPTIONS_DUMP}" \
+      | gzip -9 > "${TEMPORAIRE}" || echouer "mysqldump a échoué"
+    ;;
+  variable)
+    docker exec "${MYSQL_CONTAINER}" sh -c \
+      "MYSQL_PWD=\"\$MYSQL_ROOT_PASSWORD\" exec mysqldump -uroot ${OPTIONS_DUMP}" \
+      | gzip -9 > "${TEMPORAIRE}" || echouer "mysqldump a échoué"
+    ;;
+  hote)
+    docker exec -i -e MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" "${MYSQL_CONTAINER}" sh -c \
+      "exec mysqldump -uroot ${OPTIONS_DUMP}" \
+      | gzip -9 > "${TEMPORAIRE}" || echouer "mysqldump a échoué"
+    ;;
+esac
 
 # --- Contrôles ------------------------------------------------------------ #
 # Un dump tronqué se reconnaît à l'absence de la ligne finale que mysqldump

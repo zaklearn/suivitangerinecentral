@@ -1,5 +1,7 @@
-# Image de l'app Timesheet & Facturation, pour l'option B (déploiement sur le
-# VPS, derrière Traefik, MySQL non exposé).
+# Image de l'app Timesheet & Facturation.
+#
+# Construite par deploy/stack/compose.yaml, avec le dépôt entier pour contexte
+# (app/ depuis la racine de la plateforme).
 #
 # Base Ubuntu 24.04 et non python:3.x-slim : elle fournit LibreOffice 24.2,
 # la version exacte avec laquelle le rendu PDF des deux modèles a été vérifié
