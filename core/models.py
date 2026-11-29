@@ -49,6 +49,12 @@ from core.enums import (
 
 # Précisions décimales : montants sur 2 décimales, quantités sur 2 décimales.
 MONEY = Numeric(14, 2)
+# Les TARIFS ont besoin de plus de précision que les montants. Un TJM de
+# 333 USD donne un tarif horaire de 41,625 USD : arrondi au centime, 8 heures
+# facturées feraient 332,96 USD au lieu de 333. Un TJM à deux décimales divisé
+# par 8 compte au plus cinq décimales (1/800 = 0,00125) ; six laissent une
+# marge. Seul le MONTANT est arrondi au centime, jamais le tarif en amont.
+TAUX = Numeric(14, 6)
 QTY = Numeric(10, 2)
 PCT = Numeric(6, 2)
 
@@ -105,7 +111,7 @@ class User(Base):
     hash_mdp: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[Role] = mapped_column(_enum(Role, "role_enum"), nullable=False)
     tjm_jour: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
-    tjm_heure: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    tjm_heure: Mapped[Decimal | None] = mapped_column(TAUX, nullable=True)
     # Bloc société de l'expert, imprimé en haut à droite de la facture.
     societe_nom: Mapped[str | None] = mapped_column(String(255), nullable=True)
     societe_adresse: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -217,7 +223,7 @@ class Entry(Base):
     date_entry: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     unite: Mapped[Unite] = mapped_column(_enum(Unite, "unite_enum"), nullable=False)
     quantite: Mapped[Decimal] = mapped_column(QTY, nullable=False)
-    taux_applique: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
+    taux_applique: Mapped[Decimal] = mapped_column(TAUX, nullable=False)
     montant: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     heures_par_jour_snap: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
     note_livrable: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -328,7 +334,7 @@ class InvoiceLabor(Base):
     projet: Mapped[str] = mapped_column(String(255), nullable=False)
     deliverable_output: Mapped[str | None] = mapped_column(Text, nullable=True)
     quantite: Mapped[Decimal] = mapped_column(QTY, nullable=False)
-    taux: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
+    taux: Mapped[Decimal] = mapped_column(TAUX, nullable=False)
     montant: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
 
     invoice: Mapped[Invoice] = relationship(back_populates="labor_lines")

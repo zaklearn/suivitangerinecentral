@@ -148,78 +148,127 @@ def creer_brouillon(
     if montant_avance is None or montant_avance < 0:
         return None, ["L'avance doit être un montant positif ou nul."]
 
-    facture = Invoice(
-        user_id=user_id,
-        statut=StatutFacture.BROUILLON,
-        periode_debut=periode_debut,
-        periode_fin=periode_fin,
-        avance=arrondi_money(montant_avance),
-    )
-    session.add(facture)
-    session.flush()
-    journaliser(
-        session, auteur_id, "invoice_draft_create", "invoices", facture.id,
-        {"user_id": user_id, "periode_debut": periode_debut, "periode_fin": periode_fin},
-    )
-    if entry_ids:
-        erreurs = attacher_entrees(session, auteur_id, facture.id, entry_ids)
-        if erreurs:
-            return None, erreurs
-    recalculer_brouillon(session, facture.id)
+    # Point de reprise : si le rattachement échoue, le brouillon disparaît avec
+    # lui. Sans cela, renvoyer une liste d'erreurs est un retour normal, suivi
+    # d'un commit par `get_session()` — et un brouillon vide restait en base.
+    point = session.begin_nested()
+    try:
+        facture = Invoice(
+            user_id=user_id,
+            statut=StatutFacture.BROUILLON,
+            periode_debut=periode_debut,
+            periode_fin=periode_fin,
+            avance=arrondi_money(montant_avance),
+        )
+        session.add(facture)
+        session.flush()
+        journaliser(
+            session, auteur_id, "invoice_draft_create", "invoices", facture.id,
+            {"user_id": user_id, "periode_debut": periode_debut, "periode_fin": periode_fin},
+        )
+        if entry_ids:
+            erreurs = attacher_entrees(session, auteur_id, facture.id, entry_ids)
+            if erreurs:
+                point.rollback()
+                return None, erreurs
+        recalculer_brouillon(session, facture.id)
+    except Exception:
+        if point.is_active:
+            point.rollback()
+        raise
+    point.commit()
     return facture, []
 
 
 def attacher_entrees(
     session: Session, auteur_id: int | None, invoice_id: int, entry_ids: list[int]
 ) -> list[str]:
-    """Rattache des entrées à un brouillon."""
+    """Rattache des tâches à un brouillon, en tout ou rien.
+
+    Deux garanties, qui manquaient :
+
+    * **Exclusivité.** Les tâches visées sont lues en FOR UPDATE avant tout
+      contrôle. Deux factures qui réclament la même tâche en même temps sont
+      ainsi sérialisées : la seconde voit `invoice_id` déjà posé et refuse.
+    * **Atomicité.** Rien n'est modifié avant que TOUTES les tâches aient
+      passé les contrôles. Un refus ne laisse donc aucun rattachement
+      partiel — ce qui arrivait, puisque la boucle écrivait au fur et à
+      mesure et que le retour d'une liste d'erreurs est un retour normal,
+      suivi d'un commit par `get_session()`.
+    """
     facture = session.get(Invoice, invoice_id)
     if facture is None:
         return ["Facture inconnue."]
     if StatutFacture(facture.statut) is not StatutFacture.BROUILLON:
         return ["Facture déjà émise : elle n'est plus modifiable."]
+    if not entry_ids:
+        return []
 
-    for entry_id in entry_ids:
-        entry = session.get(Entry, entry_id)
-        if entry is None:
-            return [f"Entrée {entry_id} inconnue."]
-        if entry.user_id != facture.user_id:
-            return [f"L'entrée {entry_id} appartient à un autre expert."]
-        if not entry.facturable:
-            return [f"L'entrée {entry_id} est marquée non facturable."]
-        if entry.invoice_id not in (None, invoice_id):
-            return [f"L'entrée {entry_id} est déjà rattachée à une autre facture."]
-        # Les nouvelles factures sont exclusivement horaires : une tâche
-        # historique en jours ne peut pas y figurer sans conversion, et une
-        # conversion silencieuse est écartée (G-05). Les factures déjà émises
-        # qui en contiennent ne sont pas touchées.
-        if Unite(entry.unite) is not Unite.HEURE:
-            return [
-                f"L'entrée {entry_id} est exprimée en jours : les nouvelles "
-                "factures sont exclusivement horaires. Cette tâche historique "
-                "doit être régularisée à part."
-            ]
-        # La période de la facture, quand elle est renseignée, est un contrôle
-        # métier et non un simple filtre d'affichage.
-        if facture.periode_debut and entry.date_entry < facture.periode_debut:
-            return [
-                f"L'entrée {entry_id} du {entry.date_entry} précède le début "
-                f"de période de la facture ({facture.periode_debut})."
-            ]
-        if facture.periode_fin and entry.date_entry > facture.periode_fin:
-            return [
-                f"L'entrée {entry_id} du {entry.date_entry} dépasse la fin de "
-                f"période de la facture ({facture.periode_fin})."
-            ]
-        entry.invoice_id = invoice_id
+    demandes = sorted({int(i) for i in entry_ids})
+    # Verrou puis relecture : l'ordre trié des identifiants évite les
+    # interblocages entre deux factures qui réclament les mêmes tâches.
+    trouvees = {
+        e.id: e
+        for e in session.scalars(
+            select(Entry).where(Entry.id.in_(demandes)).order_by(Entry.id).with_for_update()
+        )
+    }
+    for entry in trouvees.values():
+        session.refresh(entry)
+
+    for entry_id in demandes:
+        erreurs = _controler_rattachement(facture, trouvees.get(entry_id), entry_id)
+        if erreurs:
+            return erreurs
+
+    for entry_id in demandes:
+        trouvees[entry_id].invoice_id = invoice_id
     session.flush()
     journaliser(
         session, auteur_id, "invoice_entries_attach", "invoices", invoice_id,
-        {"entry_ids": entry_ids},
+        {"entry_ids": demandes},
     )
     recalculer_brouillon(session, invoice_id)
     return []
 
+
+def _controler_rattachement(
+    facture: Invoice, entry: Entry | None, entry_id: int
+) -> list[str]:
+    """Contrôles d'éligibilité d'une tâche pour une facture.
+
+    Extrait de `attacher_entrees()` pour être rejoué tel quel à l'émission :
+    un brouillon peut avoir été modifié entre-temps.
+    """
+    if entry is None:
+        return [f"Tâche {entry_id} inconnue."]
+    if entry.user_id != facture.user_id:
+        return [f"La tâche {entry_id} appartient à un autre expert."]
+    if not entry.facturable:
+        return [f"La tâche {entry_id} est marquée non facturable."]
+    if entry.invoice_id not in (None, facture.id):
+        return [f"La tâche {entry_id} est déjà rattachée à une autre facture."]
+    # Les nouvelles factures sont exclusivement horaires : une tâche
+    # historique en jours ne peut pas y figurer sans conversion, et une
+    # conversion silencieuse est écartée (G-05).
+    if Unite(entry.unite) is not Unite.HEURE:
+        return [
+            f"La tâche {entry_id} est exprimée en jours : les nouvelles "
+            "factures sont exclusivement horaires. Cette tâche historique "
+            "doit être régularisée à part."
+        ]
+    # La période de la facture est un contrôle métier, pas un filtre d'écran.
+    if facture.periode_debut and entry.date_entry < facture.periode_debut:
+        return [
+            f"La tâche {entry_id} du {entry.date_entry} précède le début de "
+            f"période de la facture ({facture.periode_debut})."
+        ]
+    if facture.periode_fin and entry.date_entry > facture.periode_fin:
+        return [
+            f"La tâche {entry_id} du {entry.date_entry} dépasse la fin de "
+            f"période de la facture ({facture.periode_fin})."
+        ]
+    return []
 
 def detacher_entrees(
     session: Session, auteur_id: int | None, invoice_id: int, entry_ids: list[int]
@@ -408,9 +457,26 @@ def emettre(
     if StatutFacture(facture.statut) is not StatutFacture.BROUILLON:
         return None, [f"Facture déjà {facture.statut} : elle ne peut pas être réémise."]
 
+    # Un brouillon peut avoir été modifié depuis son montage : les tâches sont
+    # relues sous verrou et recontrôlées avant d'être figées. Dates, caractère
+    # facturable, appartenance et unité sont ainsi vérifiés à l'émission même.
+    rattachees = list(
+        session.scalars(
+            select(Entry)
+            .where(Entry.invoice_id == invoice_id)
+            .order_by(Entry.id)
+            .with_for_update()
+        )
+    )
+    for entry in rattachees:
+        session.refresh(entry)
+        erreurs = _controler_rattachement(facture, entry, entry.id)
+        if erreurs:
+            return None, erreurs
+
     lignes = lignes_labor_brouillon(session, invoice_id)
     if not lignes and not facture.odc_lines:
-        return None, ["Facture vide : rattachez au moins une entrée ou une ligne ODC."]
+        return None, ["Facture vide : rattachez au moins une tâche ou une ligne ODC."]
 
     emission = date_emission or date.today()
     echeance = date_echeance or emission + timedelta(days=DELAI_PAIEMENT_JOURS)
@@ -459,18 +525,21 @@ def emettre(
 
     derniere_erreur: Exception | None = None
     for _ in range(MAX_TENTATIVES_NUMERO):
-        numero = prochain_numero(session, facture.user_id, emission.year)
-        facture.numero = numero
+        # Point de reprise autour de la seule attribution du numéro. Un
+        # `session.rollback()` annulerait toute la transaction — donc les lignes
+        # figées et le statut qui viennent d'être posés, perdus en silence sur
+        # le premier conflit de numérotation.
+        point = session.begin_nested()
         try:
+            facture.numero = prochain_numero(session, facture.user_id, emission.year)
             session.flush()
-            break
         except IntegrityError as exc:
             # Course entre deux émissions simultanées : on reprend un numéro.
             derniere_erreur = exc
-            session.rollback()
-            facture = session.get(Invoice, invoice_id)
-            if facture is None:
-                return None, ["Facture introuvable après conflit de numérotation."]
+            point.rollback()
+            continue
+        point.commit()
+        break
     else:
         return None, [
             "Impossible d'attribuer un numéro de facture unique après plusieurs "

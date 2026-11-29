@@ -13,7 +13,7 @@ from core.auth import (
     reinitialiser_mot_de_passe,
     require_action,
 )
-from core.config_service import valider_tjm
+from core.config_service import tarif_horaire_propose, valider_tjm
 from core.db import get_session
 from core.enums import Role
 from core.models import User
@@ -43,7 +43,9 @@ def afficher() -> None:
                     "Email": c.email,
                     "Rôle": LIBELLES_ROLE[Role(c.role)],
                     "TJM jour": usd(c.tjm_jour) if c.tjm_jour else "—",
-                    "TJM heure": usd(c.tjm_heure) if c.tjm_heure else "—",
+                    "Tarif horaire": (
+                        f"${Decimal(c.tjm_heure).normalize():f}" if c.tjm_heure else "—"
+                    ),
                     "Code facture": c.code_facture or "—",
                     "Actif": "oui" if c.actif else "non",
                     "Mdp à changer": "oui" if c.must_change_pwd else "non",
@@ -75,9 +77,29 @@ def _formulaire_creation(auteur_id: int) -> None:
         role = st.selectbox(
             "Rôle", list(Role), format_func=lambda r: LIBELLES_ROLE[r], key="create_role"
         )
-        colonnes_tjm = st.columns(2)
-        tjm_jour = colonnes_tjm[0].text_input("TJM jour (USD)", value="")
-        tjm_heure = colonnes_tjm[1].text_input("TJM heure (USD)", value="")
+        st.markdown("**Tarifs (USD)**")
+        tjm_jour = st.text_input(
+            "TJM jour", value="", key="create_tjm_jour",
+            help="Le tarif horaire en est déduit automatiquement : TJM / 8.",
+        )
+        propose = tarif_horaire_propose(tjm_jour)
+        colonnes_tjm = st.columns([2, 3])
+        personnaliser = colonnes_tjm[0].checkbox(
+            "Personnaliser le tarif horaire", value=False, key="create_perso_taux"
+        )
+        if personnaliser:
+            tjm_heure = colonnes_tjm[1].text_input(
+                "Tarif horaire", value=str(propose) if propose is not None else "",
+                key="create_tjm_heure",
+            )
+        else:
+            tjm_heure = str(propose) if propose is not None else ""
+            colonnes_tjm[1].text_input(
+                "Tarif horaire (déduit)", value=tjm_heure, disabled=True,
+                key="create_tjm_heure_ro",
+                help="TJM / 8, sans arrondi prématuré : seul le montant final "
+                     "est arrondi au centime.",
+            )
         st.caption(
             "Laisser le mot de passe vide génère un mot de passe temporaire, "
             "affiché une seule fois, avec changement forcé à la connexion."
@@ -143,12 +165,38 @@ def _formulaire_edition(auteur_id: int, user_id: int) -> None:
             format_func=lambda r: LIBELLES_ROLE[r],
             key=f"edit_role_{user_id}",
         )
-        st.markdown("**TJM (USD)** — le changement ne s'applique qu'aux futures saisies.")
+        st.markdown(
+            "**Tarifs (USD)** — le changement ne s'applique qu'aux futures saisies ; "
+            "les tâches déjà saisies gardent leur tarif figé."
+        )
         colonnes_tjm = st.columns(3)
-        tjm_jour = colonnes_tjm[0].text_input("TJM jour", value=valeurs["tjm_jour"])
-        tjm_heure = colonnes_tjm[1].text_input("TJM heure", value=valeurs["tjm_heure"])
-        code_facture = colonnes_tjm[2].text_input(
-            "Code facture", value=valeurs["code_facture"],
+        tjm_jour = colonnes_tjm[0].text_input(
+            "TJM jour", value=valeurs["tjm_jour"], key=f"tjm_j_{user_id}",
+            help="Le tarif horaire en est déduit : TJM / 8.",
+        )
+        propose = tarif_horaire_propose(tjm_jour)
+        aligne = (
+            propose is not None
+            and valeurs["tjm_heure"] not in ("", None)
+            and Decimal(valeurs["tjm_heure"]) == propose
+        )
+        personnaliser = colonnes_tjm[1].checkbox(
+            "Tarif horaire personnalisé",
+            value=bool(valeurs["tjm_heure"]) and not aligne,
+            key=f"perso_{user_id}",
+        )
+        if personnaliser:
+            tjm_heure = colonnes_tjm[2].text_input(
+                "Tarif horaire", value=valeurs["tjm_heure"], key=f"tjm_h_{user_id}"
+            )
+        else:
+            tjm_heure = str(propose) if propose is not None else ""
+            colonnes_tjm[2].text_input(
+                "Tarif horaire (déduit)", value=tjm_heure, disabled=True,
+                key=f"tjm_h_ro_{user_id}",
+            )
+        code_facture = st.text_input(
+            "Code facture", value=valeurs["code_facture"], key=f"code_{user_id}",
             help="Discriminant de la séquence de numéros de facture (ex. JD).",
         )
         st.markdown("**Bloc société** — imprimé en haut à droite de la facture.")

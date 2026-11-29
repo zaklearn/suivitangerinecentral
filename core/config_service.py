@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from core.audit import journaliser
 from core.db import get_config
 from core.enums import HEURES_PAR_JOUR
-from core.integrity import consommation_projet
+from core.integrity import consommation_projet, heures_consommees_projet
 from core.enums import MotifCloture, StatutLivrable, StatutProjet
 from core.models import Allocation, Config, Deliverable, Entry, Project, User
 
@@ -100,6 +100,21 @@ def maj_parametres(
 # --------------------------------------------------------------------------- #
 # 2.2 TJM & société par expert
 # --------------------------------------------------------------------------- #
+def tarif_horaire_propose(tjm_jour: Any) -> Decimal | None:
+    """Tarif horaire déduit du TJM : TJM / 8 (G-01).
+
+    Proposé, jamais imposé : l'administrateur peut le personnaliser, par
+    exemple pour un contrat qui fixe directement un tarif horaire.
+
+    La division n'est pas arrondie ici. Un TJM de 333 donne 41,625 ; arrondir
+    au centime à ce stade ferait 332,96 USD pour 8 heures au lieu de 333.
+    Seul le montant final est arrondi au centime.
+    """
+    valeur = _vers_decimal(tjm_jour)
+    if valeur is None or valeur < 0:
+        return None
+    return valeur / HEURES_PAR_JOUR
+
 def valider_tjm(tjm_jour: Any, tjm_heure: Any) -> list[str]:
     erreurs: list[str] = []
     for libelle, valeur in (("tjm_jour", tjm_jour), ("tjm_heure", tjm_heure)):
@@ -290,9 +305,14 @@ def accorder_jh_supplementaires(
     (CF-02). Le volume initial `budget_jours` n'est jamais touché, de sorte
     que contrat et avenants restent distinguables.
     """
-    projet = session.get(Project, project_id)
+    # Même discipline que pour les saisies : le volume autorisé est modifié,
+    # donc la ligne du projet est verrouillée et relue avant décision.
+    projet = session.scalars(
+        select(Project).where(Project.id == project_id).with_for_update()
+    ).first()
     if projet is None:
         return None, ["Projet inconnu."]
+    session.refresh(projet)
     montant = _vers_decimal(jours)
     if montant is None:
         return None, ["Le nombre de JH doit être numérique."]
@@ -311,15 +331,13 @@ def accorder_jh_supplementaires(
     # Un retrait ne doit pas faire passer le volume autorisé sous ce qui est
     # déjà consommé : les heures travaillées ne s'annulent pas.
     if montant < 0:
-        conso = consommation_projet(session, project_id)
-        if conso:
-            nouvelles_heures = (Decimal(projet.budget_jours or 0) + apres) * HEURES_PAR_JOUR
-            if nouvelles_heures < conso[0].heures_consommees:
-                return None, [
-                    f"Retrait impossible : {conso[0].heures_consommees} h sont "
-                    f"déjà imputées, le retrait ramènerait le volume à "
-                    f"{nouvelles_heures} h."
-                ]
+        consommees = heures_consommees_projet(session, project_id, verrouiller=True)
+        nouvelles_heures = (Decimal(projet.budget_jours or 0) + apres) * HEURES_PAR_JOUR
+        if nouvelles_heures < consommees:
+            return None, [
+                f"Retrait impossible : {consommees} h sont déjà imputées, "
+                f"le retrait ramènerait le volume à {nouvelles_heures} h."
+            ]
 
     projet.jh_supplementaires = apres
     session.flush()

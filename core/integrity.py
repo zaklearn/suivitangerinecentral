@@ -171,7 +171,10 @@ class ConsommationProjet:
 
 
 def heures_consommees_projet(
-    session: Session, project_id: int, exclure_entry_id: int | None = None
+    session: Session,
+    project_id: int,
+    exclure_entry_id: int | None = None,
+    verrouiller: bool = False,
 ) -> Decimal:
     """Heures imputees au contrat sur un projet, tous experts confondus.
 
@@ -179,6 +182,25 @@ def heures_consommees_projet(
     MODIFICATION : la contribution actuelle de l'entree est retiree avant
     de comparer la nouvelle quantite au solde.
     """
+    if verrouiller:
+        # Sous MySQL en REPEATABLE READ, une agrégation ordinaire est servie
+        # depuis l'instantané de la transaction : si celle-ci a déjà lu les
+        # entrées, le total reste celui d'avant, même après l'obtention du
+        # verrou sur le projet. Une lecture VERROUILLANTE, elle, lit toujours
+        # la dernière version committée. D'où la somme faite en Python sur des
+        # lignes lues en FOR UPDATE, plutôt qu'un SUM() non verrouillé.
+        requete = (
+            select(Entry.id, expr_heures(True))
+            .where(Entry.project_id == project_id)
+            .with_for_update()
+        )
+        if exclure_entry_id is not None:
+            requete = requete.where(Entry.id != exclure_entry_id)
+        return sum(
+            (Decimal(str(heures or 0)) for _eid, heures in session.execute(requete)),
+            Decimal("0"),
+        )
+
     requete = select(func.coalesce(func.sum(expr_heures(True)), 0)).where(
         Entry.project_id == project_id
     )
@@ -247,8 +269,15 @@ def solde_contractuel(
     projet = session.scalars(requete).first()
     if projet is None:
         raise ValueError(f"projet inconnu : {project_id}")
+    if verrouiller:
+        # Le verrou vient d'être pris : on relit le projet depuis la base pour
+        # que `jh_supplementaires` et `budget_jours` soient ceux d'après le
+        # dernier commit, et non ceux d'un instantané antérieur.
+        session.refresh(projet)
     autorisees = projet.heures_autorisees
-    consommees = heures_consommees_projet(session, project_id, exclure_entry_id)
+    consommees = heures_consommees_projet(
+        session, project_id, exclure_entry_id, verrouiller=verrouiller
+    )
     return autorisees, consommees, autorisees - consommees
 
 # --------------------------------------------------------------------------- #

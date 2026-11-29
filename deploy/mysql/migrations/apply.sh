@@ -39,16 +39,33 @@ mysql_root() {
 
 echo "Base : ${BASE} (conteneur ${MYSQL_CONTAINER})"
 
-# Journal des migrations appliquées.
-mysql_root "${BASE}" <<'SQL' >/dev/null
+if [ "${DRY_RUN}" -eq 1 ]; then
+  echo "(--dry-run : lecture seule, rien n'est créé ni modifié)"
+fi
+
+# Journal des migrations appliquées. En --dry-run on ne le crée PAS : ce mode
+# doit être strictement en lecture seule, y compris lorsque la table n'existe
+# pas encore. On se contente alors de regarder si elle est là.
+if [ "${DRY_RUN}" -eq 0 ]; then
+  mysql_root "${BASE}" <<'SQL' >/dev/null
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
   `fichier`     VARCHAR(255) NOT NULL,
   `applique_le` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`fichier`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 SQL
+fi
 
-appliquees="$(mysql_root -N -B "${BASE}" -e 'SELECT fichier FROM schema_migrations' | tr -d '\r')"
+journal_present="$(mysql_root -N -B -e "
+  SELECT COUNT(*) FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = '${BASE}' AND TABLE_NAME = 'schema_migrations';" | tr -d '\r')"
+
+if [ "${journal_present}" = "0" ]; then
+  echo "  (journal schema_migrations absent : aucune migration encore appliquée)"
+  appliquees=""
+else
+  appliquees="$(mysql_root -N -B "${BASE}" -e 'SELECT fichier FROM schema_migrations' | tr -d '\r')"
+fi
 
 restant=0
 for fichier in $(ls -1 [0-9]*.sql 2>/dev/null | sort); do

@@ -66,6 +66,12 @@ FORMULE_AMOUNT_LABOR = (
     'InvoiceDetails[[#This Row],[Rate/Hour]],"")))'
 )
 FORMAT_QUANTITE = "#,##0.##"
+# Un tarif horaire déduit d'un TJM n'est pas toujours un nombre entier de
+# centimes : 333 / 8 = 41,625. Le format du modèle, « $#,##0.00 », afficherait
+# $41,63 en regard d'un montant calculé sur 41,625, soit une facture
+# visiblement incohérente. Ce format montre les décimales réellement en jeu et
+# laisse les tarifs ronds inchangés.
+FORMAT_TAUX = '"$"#,##0.00##'
 
 
 def nom_fichier_facture(numero: str | None, invoice_id: int, extension: str = "xlsx") -> str:
@@ -160,7 +166,9 @@ def generer_facture(session: Session, invoice_id: int) -> tuple[BytesIO, str]:
         cellule_qte = ws.cell(row=r, column=COL_QTE)
         cellule_qte.value = float(ligne["quantite"])
         cellule_qte.number_format = FORMAT_QUANTITE
-        ws.cell(row=r, column=COL_TAUX).value = float(ligne["taux"])
+        cellule_taux = ws.cell(row=r, column=COL_TAUX)
+        cellule_taux.value = float(ligne["taux"])
+        cellule_taux.number_format = FORMAT_TAUX
         # Amount : la formule du modèle, conservée (et recopiée si débordement).
         ws.cell(row=r, column=COL_MONTANT).value = FORMULE_AMOUNT_LABOR
 
