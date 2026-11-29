@@ -22,6 +22,9 @@ décrit dans `[bootstrap_admin]`, avec changement de mot de passe forcé.
 La génération PDF repose sur **LibreOffice headless** (`soffice`). Sans lui,
 le téléchargement Excel reste disponible et l'app le signale.
 
+Pour le déploiement sur le VPS, voir
+[Déploiement sur hbnfactory.cloud](#déploiement-sur-hbnfactorycloud).
+
 ### Tests
 
 ```bash
@@ -40,7 +43,7 @@ ou `pdftotext` sont absents.
 app.py                     porte d'accès + navigation par rôle
 core/
   models.py                11 tables ORM                        (M6)
-  db.py                    engine Aiven SSL, sessions, bootstrap(M6)
+  db.py                    engine MySQL, ssl_mode, bootstrap     (M6)
   integrity.py             les 5 règles d'intégrité             (M6)
   security.py  auth.py     bcrypt, matrice de permissions       (M1)
   audit.py                 journalisation audit_log
@@ -55,13 +58,16 @@ core/
   pdf.py                   conversion xlsx → pdf (LibreOffice)
 ui/                        un module Streamlit par écran
 templates/                 les deux modèles Excel d'origine
+deploy/
+  mysql/                   inspection du VPS, création de la base, sauvegarde
+  app/                     image Docker et service Traefik (option B)
 ```
 
 ## Les décisions structurantes, et où elles vivent dans le code
 
 | Décision | Implémentation |
 |---|---|
-| MySQL Aiven, SSL obligatoire | `core/db.py` — CA écrit depuis `st.secrets`, `connect_args={"ssl": {"ca": …}}` |
+| MySQL, TLS réglable | `core/db.py` — `ssl_mode` (`disabled`/`require`/`verify-ca`/`verify-identity`), CA depuis `st.secrets` ou le magasin système |
 | Jour **ou** heure, aucune conversion en facturation | `montant = quantite × taux_applique`, `core/entries_service.py` |
 | TJM par expert, figé à la saisie | `entries.taux_applique`, snapshot pris dans `creer_entree()` |
 | USD | `config.devise`, non modifiable en v1 |
@@ -185,6 +191,219 @@ produisent pas deux fois le même numéro, la seconde prend le suivant.
 * `audit_log` filtre les champs sensibles avant écriture.
 * Secrets uniquement via `st.secrets`, et `.streamlit/secrets.toml` est
   dans `.gitignore`.
+
+## Déploiement sur hbnfactory.cloud
+
+Le MySQL Aiven gratuit ferme le 21/12/2026. La base ne contient aucune donnée
+saisie : il n'y a **rien à migrer**. On repart d'une base vide, et `bootstrap()`
+crée les 11 tables et l'administrateur initial au premier lancement.
+
+Tout est dans `deploy/`. Aucun script ne suppose quoi que ce soit du VPS :
+`deploy/mysql/00_inspect.sh` relève les valeurs, les autres les reçoivent.
+
+### Option retenue : B — l'app sur le VPS
+
+| | A — app sur Streamlit Cloud | **B — app sur le VPS** |
+|---|---|---|
+| Exposition de MySQL | port ouvert à tout Internet | aucune : réseau Docker privé |
+| TLS du lien base | à la charge de MySQL, certificat à gérer | sans objet |
+| HTTPS de l'app | fourni par Streamlit Cloud | fourni par Traefik, déjà en place |
+| Génération PDF | **à vérifier** (voir plus bas) | LibreOffice 24.2 dans l'image |
+| Renouvellement de certificat | tous les 90 jours en variante Let's Encrypt | assuré par Traefik |
+| Déploiement | automatique au push | `bash deploy/app/deploy.sh` |
+
+Trois raisons décident :
+
+**Le port MySQL devrait être ouvert au monde entier.** Streamlit Community
+Cloud ne publie aucune plage d'adresses de sortie stable : il n'y a rien à
+restreindre dans `ufw`. La règle serait `from any`, et la seule défense
+restante le mot de passe de `suivi_app`. En option B, MySQL ne quitte jamais
+le réseau Docker.
+
+**La génération PDF.** `core/pdf.py` appelle LibreOffice headless, absent de
+Streamlit Community Cloud. Un `packages.txt` l'installerait, mais l'app y
+dispose d'environ 1 Go de mémoire et la conversion peut échouer. Indice : le
+dépôt contient `reportlab` et `fpdf2` dans `requirements.txt`, qu'**aucune
+ligne de code n'utilise** — le problème semble avoir déjà été rencontré. En
+option B la question disparaît : LibreOffice 24.2 est dans l'image, et c'est
+la version avec laquelle le rendu des deux modèles a été vérifié. Les deux
+dépendances inutilisées peuvent alors être retirées.
+
+**Traefik ne peut pas servir d'intermédiaire pour MySQL.** Le protocole démarre
+en clair puis bascule en TLS, à la manière d'un STARTTLS : Traefik ne peut pas
+terminer ce TLS. Un routeur TCP en `tls.passthrough` ne relaierait que des
+octets, le chiffrement restant entièrement à la charge de MySQL.
+
+L'option A reste documentée dans `deploy/mysql/optionA-exposition-publique.md`,
+avec le choix du certificat, le contenu de `ca_cert` et les règles `ufw`.
+
+### Marche à suivre
+
+Les commandes sont à lancer sur le VPS, dans l'ordre. `$MYSQL_CONTAINER` est le
+nom relevé à l'étape 1.
+
+**1. Relever la configuration du VPS** — ne modifie rien.
+
+```bash
+git clone -b claude/prompt-detail-74bqi9 \
+  https://github.com/zaklearn/suivitangerinecentral.git /srv/suivi-tangerine/suivitangerinecentral
+cd /srv/suivi-tangerine/suivitangerinecentral
+bash deploy/mysql/00_inspect.sh | tee /tmp/inspect.txt
+```
+
+En retenir : le nom du conteneur de base, le moteur et sa version, ses réseaux
+Docker, le réseau de Traefik, son entryPoint HTTPS et son resolver ACME.
+
+La cible est **MySQL 8.x**. Si c'est MariaDB, tout fonctionne quand même :
+`01_create_db.sql` demande explicitement `utf8mb4_unicode_ci`, qui existe sous
+les deux moteurs, au lieu du `utf8mb4_0900_ai_ci` propre à MySQL 8. Deux points
+à surveiller alors : la colonne `audit_log.detail`, de type `JSON`, que MariaDB
+traite comme un `LONGTEXT` avec contrainte — sans effet sur l'app, qui n'y fait
+aucune requête JSON ; et les `ENUM` natifs, identiques sur les deux moteurs.
+Vérifier après le premier lancement que les 11 tables sont bien créées.
+
+**2. Créer la base et l'utilisateur.**
+
+```bash
+export MYSQL_CONTAINER=<nom-relevé-à-l-étape-1>
+
+# Revoir le SQL avant de l'exécuter — ne demande aucun secret :
+bash deploy/mysql/01_create_db.sh --dry-run
+
+# Puis pour de vrai. Laisser le mot de passe vide pour en générer un ;
+# il n'est affiché qu'une fois, le copier aussitôt.
+bash deploy/mysql/01_create_db.sh
+```
+
+Contrôle :
+
+```bash
+docker exec -i "$MYSQL_CONTAINER" mysql -uroot -p < deploy/mysql/02_verify.sql
+```
+
+La liste des tables est vide à ce stade : c'est normal, `bootstrap()` ne les
+crée qu'au premier lancement de l'app.
+
+**3. Déposer les secrets**, hors du dépôt, lisibles par leur seul propriétaire.
+
+```bash
+sudo mkdir -p /srv/suivi-tangerine
+sudo cp deploy/mysql/secrets.toml.hbnfactory.example /srv/suivi-tangerine/secrets.toml
+sudo nano /srv/suivi-tangerine/secrets.toml   # bloc OPTION B ; renseigner les CHANGEME
+sudo chmod 600 /srv/suivi-tangerine/secrets.toml
+```
+
+`host` est le **nom du conteneur MySQL**, pas `localhost` : `localhost`
+désignerait le conteneur de l'app. `port` est le port interne, `3306`, et non un
+port publié sur l'hôte. `ssl_mode = "disabled"` : le trafic ne quitte pas le
+réseau Docker.
+
+**4. Configurer et démarrer l'app.**
+
+```bash
+cd deploy/app
+cp .env.example .env
+nano .env        # noms de réseau, entryPoint, resolver, chemin des secrets
+docker compose up -d --build
+docker compose logs -f suivi-app     # Ctrl-C pour quitter
+```
+
+Le premier build télécharge LibreOffice : compter quelques minutes.
+
+Un enregistrement DNS `suivi.hbnfactory.cloud` doit pointer vers le VPS avant
+que Traefik puisse obtenir le certificat.
+
+**5. Test de bout en bout.**
+
+```bash
+# a. Le conteneur est sain
+docker inspect -f '{{.State.Health.Status}}' suivi-tangerine      # -> healthy
+
+# b. bootstrap() a créé les 11 tables
+docker exec -i "$MYSQL_CONTAINER" mysql -uroot -p -e \
+  "SELECT COUNT(*) AS tables_creees FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA='suivi_tangerine';"                        # -> 11
+
+docker exec -i "$MYSQL_CONTAINER" mysql -uroot -p -e \
+  "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA='suivi_tangerine' ORDER BY TABLE_NAME;"
+
+# c. L'admin initial existe, avec changement de mot de passe exigé
+docker exec -i "$MYSQL_CONTAINER" mysql -uroot -p -e \
+  "SELECT nom, email, role, actif, must_change_pwd
+     FROM suivi_tangerine.users;"                                 # -> must_change_pwd = 1
+
+# d. La connexion est bien journalisée après l'étape suivante
+docker exec -i "$MYSQL_CONTAINER" mysql -uroot -p -e \
+  "SELECT action, entity, created_at FROM suivi_tangerine.audit_log
+    ORDER BY id DESC LIMIT 5;"
+```
+
+Puis dans le navigateur, sur `https://suivi.hbnfactory.cloud` :
+
+1. se connecter avec l'email et le mot de passe de `[bootstrap_admin]` ;
+2. l'app ne propose **que** le changement de mot de passe — aucun autre écran
+   n'est accessible tant que `must_change_pwd` vaut 1 ;
+3. changer le mot de passe (10 caractères minimum, une lettre, un chiffre) ;
+4. la navigation complète apparaît : Dashboard, Timesheet, Facturation,
+   Supervision, Configuration, Utilisateurs, Intégrité, Mon compte ;
+5. ouvrir **Intégrité** et lancer le contrôle : « Connexion base : OK » et
+   aucune anomalie sur une base vide ;
+6. créer un projet, une allocation et une entrée, puis générer le timesheet et
+   demander le PDF : c'est ce qui prouve que LibreOffice fonctionne dans le
+   conteneur.
+
+Relancer ensuite la requête (d) : l'action `login`, puis `password_change`,
+doivent y figurer.
+
+**6. Sauvegarde.**
+
+```bash
+sudo install -m 700 deploy/mysql/backup.sh /usr/local/bin/suivi-backup.sh
+
+# Un premier passage à la main, en acceptant l'absence de copie distante
+# le temps de configurer rclone ou scp :
+sudo MYSQL_CONTAINER="$MYSQL_CONTAINER" AUTORISER_SANS_COPIE=1 \
+  /usr/local/bin/suivi-backup.sh
+ls -l /srv/suivi-tangerine/backups/
+
+# Puis la tâche planifiée :
+sudo crontab -e      # coller deploy/mysql/crontab.example, adapté
+sudo crontab -l
+```
+
+Le script **sort en erreur** si aucune copie hors du VPS n'a abouti, et suspend
+alors la rotation : une sauvegarde qui ne vit que sur la machine qu'elle protège
+ne protège de rien. Configurer `RCLONE_REMOTE` ou `SCP_TARGET`.
+
+Restauration :
+
+```bash
+MYSQL_CONTAINER="$MYSQL_CONTAINER" bash deploy/mysql/restore.sh \
+  /srv/suivi-tangerine/backups/suivi_tangerine-AAAAMMJJ-HHMMSS.sql.gz
+```
+
+Le script vérifie l'archive et son empreinte, affiche l'état courant de la base,
+exige de taper `restaurer`, et prend un dump de sécurité avant d'écraser.
+
+**7. Mises à jour ultérieures.**
+
+```bash
+cd /srv/suivi-tangerine/suivitangerinecentral
+bash deploy/app/deploy.sh
+```
+
+### Secrets
+
+Rien de sensible n'est versionné. `deploy/mysql/secrets.toml.hbnfactory.example`
+et `deploy/app/.env.example` ne contiennent que des placeholders ;
+`.gitignore` exclut `deploy/app/.env` et tout `secrets.toml`. Le fichier de
+secrets réel vit dans `/srv/suivi-tangerine/`, en `chmod 600`, monté en lecture
+seule dans le conteneur.
+
+`01_create_db.sh` demande les deux mots de passe sans les afficher : ils ne
+passent ni par `argv`, donc restent invisibles dans `ps`, ni par un fichier, ni
+par l'historique du shell.
 
 ## Couverture des critères d'acceptation
 
