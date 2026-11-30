@@ -140,11 +140,6 @@ services:
       - "traefik.http.routers.tcpayment.tls.certresolver=${TRAEFIK_CERTRESOLVER:-le}"
       - "traefik.http.routers.tcpayment.middlewares=${TRAEFIK_MIDDLEWARES:-hbn-secure-headers@file}"
       - "traefik.http.services.tcpayment.loadbalancer.server.port=8501"
-      # Streamlit tient une connexion WebSocket ouverte toute la session :
-      # sans ces délais, Traefik la coupe en cours d'utilisation.
-      - "traefik.http.services.tcpayment.loadbalancer.serverstransport=tcpayment-transport@docker"
-      - "traefik.http.serverstransports.tcpayment-transport.forwardingTimeouts.readIdleTimeout=600s"
-      - "traefik.http.serverstransports.tcpayment-transport.forwardingTimeouts.idleConnTimeout=600s"
 
     logging:
       driver: json-file
